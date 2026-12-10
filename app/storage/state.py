@@ -31,6 +31,8 @@ class StateStore:
         # the verdict survives. Powers the filtered (📂) view in the /start menu.
         self._passed_ids: list[str] = []
         self._projects: list[Project] = []
+        # Projects the user sent by link: outside categories, never auto-cleaned.
+        self._manual: list[Project] = []
         # Projects that stopped accepting bids: dropped from history for good.
         self._closed_ids: list[str] = []
         # Watermark per skill_id: the publish timestamp of the last announced
@@ -55,6 +57,7 @@ class StateStore:
         self._passed_ids = [str(x) for x in data.get("passed_ids", [])]
         self._projects = [Project.from_dict(p) for p in data.get("projects", [])]
         self._closed_ids = [str(x) for x in data.get("closed_ids", [])]
+        self._manual = [Project.from_dict(p) for p in data.get("manual_projects", [])]
         raw_watermark = data.get("last_published_ts", {})
         if isinstance(raw_watermark, dict):
             self._watermarks = {str(k): int(v) for k, v in raw_watermark.items()}
@@ -82,6 +85,7 @@ class StateStore:
             "passed_ids": self._passed_ids,
             "projects": [p.to_dict() for p in self._projects],
             "closed_ids": self._closed_ids,
+            "manual_projects": [p.to_dict() for p in self._manual],
             "last_published_ts": self._watermarks,
             "skill_ids": self._skill_ids,
             "muted_skill_ids": self._muted_skill_ids,
@@ -279,12 +283,19 @@ class StateStore:
         async with self._lock:
             return [project for project in self._projects if self._watches(project.skill_id)]
 
-    async def find_project(self, project_id: str) -> Project | None:
+    async def find_project(self, project_id: str, *, manual: bool = False) -> Project | None:
         async with self._lock:
             for p in self._projects:
                 if p.id == project_id and self._watches(p.skill_id):
                     return p
+            if manual:
+                return next((p for p in self._manual if p.id == project_id), None)
             return None
+
+    async def add_manual_project(self, project: Project, limit: int = 20) -> None:
+        async with self._lock:
+            self._manual = [project, *(p for p in self._manual if p.id != project.id)][:limit]
+            await self._persist_locked()
 
     def _watches(self, skill_id: int) -> bool:
         return self._skill_ids is None or skill_id in self._skill_ids

@@ -282,3 +282,22 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), before+1)
             self.assertEqual(json.loads(self.calls[-1]["messages"][-1]["content"])["corrections"], text)
             await self.feed(callback=self.latest_regen())
+
+    async def test_owner_link_offers_bid_without_screening(self):
+        fetch = self.dp["source"].fetch_project = AsyncMock(return_value=project("777", skill=999))
+        await self.feed(text="глянь https://freelancehunt.com/project/sozdat-bota/777.html")
+        fetch.assert_awaited_once_with("777")
+        reply = self.session.requests[-1]
+        buttons = [b.callback_data for row in reply.reply_markup.inline_keyboard for b in row]
+        self.assertIn("gen:777", buttons)
+        self.assertEqual(self.calls, [])
+        await self.feed(callback="gen:777")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Вариант 1", self.session.requests[-1].text)
+        reloaded = UserRegistry(self.settings)
+        self.assertIsNotNone(await (await reloaded.get(AI_OWNER_ID)).store.find_project("777", manual=True))
+
+    async def test_other_users_link_is_ignored(self):
+        fetch = self.dp["source"].fetch_project = AsyncMock(return_value=project("777"))
+        await self.feed(text="https://freelancehunt.com/project/x/777.html", uid=111)
+        fetch.assert_not_awaited()

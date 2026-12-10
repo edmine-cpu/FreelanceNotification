@@ -85,6 +85,21 @@ class FreelancehuntSource:
         resp.raise_for_status()
         return resp.json()["data"]["attributes"]["login"]
 
+    async def fetch_project(self, project_id: str) -> Project | None:
+        """One project by id, tagged with its first watched skill (or its first skill)."""
+        async with self._request_slots:
+            resp = await self._client.get(f"/projects/{project_id}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        item = resp.json()["data"]
+        skill_ids = [int(s["id"]) for s in (item.get("attributes") or {}).get("skills") or [] if s.get("id")]
+        category = next((c for c in self._categories if c.skill_id in skill_ids), None)
+        if category is None:
+            from app.config import build_category
+            category = build_category(skill_ids[0] if skill_ids else 0)
+        return _to_project(item, category)
+
     async def project_status(self, project_id: str) -> int:
         """Status id of a project; 0 when it no longer exists."""
         async with self._request_slots:

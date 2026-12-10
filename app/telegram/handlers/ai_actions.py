@@ -4,7 +4,9 @@ import json
 import re
 import time
 
+import httpx
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -15,6 +17,7 @@ from app.ai.policy import ACCESS_DENIED, ai_allowed
 from app.ai.store import AIStore
 from app.config import Settings
 from app.llm import QuotaExceededError
+from app.source import FreelancehuntSource
 from app.storage import StateStore
 from .. import formatting, keyboards
 
@@ -25,6 +28,7 @@ _MAX_CORRECTIONS = 2000
 _CHANGE = r"(?:пересч[иі]т|переоцен|зменш|збільш|измени|изменить|меняй|сниз|повыс|увелич|уменьш|поменя|зміни|оцени|оціни|постав|сделай|зроби|recalculate|change|reduce|increase|set)"
 _PRICE = r"\b(?:цен[ауые]|ценник\w*|стоимост\w*|бюджет\w*|час(?:а|ов|ы)?|срок\w*|цін[ауиі]|вартіст\w*|годин\w*|термін\w*|price|cost|hours?|deadline)\b"
 _REPRICE = re.compile(rf"(?is){_CHANGE}.{{0,60}}{_PRICE}|{_PRICE}.{{0,60}}{_CHANGE}|(?:дешевле|дороже|cheaper|more expensive)|{_CHANGE}.{{0,40}}(?:\d+\s*(?:USD|UAH|грн|доллар|долар|\$)|\$\s*\d+)")
+_PROJECT_LINK = re.compile(r"freelancehunt\.[a-z]+/(?:[a-z]{2}/)?project/(?:[^\s/]+/)?(\d+)\.html", re.I)
 _KEEP_PRICE = re.compile(rf"(?i)(?:не\s+(?:меняй|изменяй|пересчитывай|змінюй)\s+{_PRICE}|{_PRICE}\s+не\s+(?:меняй|изменяй|пересчитывай|змінюй))")
 
 
@@ -47,7 +51,31 @@ async def _guard(callback, bid_generator=None, *, need_generator=True):
 
 async def _find_project(store, settings, project_id):
     project = await store.find_project(project_id)
-    return project if project and project.skill_id in {c.skill_id for c in settings.categories} else None
+    if project and project.skill_id in {c.skill_id for c in settings.categories}:
+        return project
+    return await store.find_project(project_id, manual=True)
+
+
+@router.message(F.text.func(_PROJECT_LINK.search))
+async def project_link(message: Message, store: StateStore, source: FreelancehuntSource,
+                       ai_store: AIStore, state: FSMContext):
+    """A project link from the owner: no screening, straight to the Generate button."""
+    if not _identity(message) or ai_store.waiting_revision(message.from_user.id):
+        raise SkipHandler
+    await state.clear()
+    project_id = _PROJECT_LINK.search(message.text).group(1)
+    try:
+        project = await source.fetch_project(project_id)
+    except (httpx.HTTPError, KeyError, ValueError):
+        log.exception("failed to fetch linked project %s", project_id)
+        project = False
+    if not project:
+        await message.answer("Не удалось загрузить проект с Freelancehunt." if project is False
+                             else "Проект не найден на Freelancehunt.")
+        return
+    await store.add_manual_project(project)
+    await message.answer(formatting.format_project_notification(project),
+                         reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_GEN_PREFIX))
