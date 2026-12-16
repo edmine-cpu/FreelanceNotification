@@ -115,6 +115,11 @@ class Settings(BaseSettings):
     # Reply to each "core" order notification with a ready bid (owner only).
     # Off by default: bids are generated only by the button.
     ai_auto_bid: bool = False
+    # Place complete bids for "core" orders on Freelancehunt through the
+    # signed-in browser profile (owner only). See browser/login for sign-in.
+    fh_auto_submit: bool = False
+    fh_browser_profile: Path = Path("/data/browser/freelancehunt")
+    fh_auto_submit_daily_limit: int = Field(default=20, ge=1, le=200)
 
     @field_validator("ai_user_id", mode="before")
     @classmethod

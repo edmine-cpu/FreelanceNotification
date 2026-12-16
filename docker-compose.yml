@@ -5,6 +5,8 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
+    # Chromium needs more shared memory than Docker's default 64 MB.
+    shm_size: "512m"
     env_file: .env
     environment:
       STATE_FILE: /data/state.json

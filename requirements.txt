@@ -2,3 +2,5 @@ aiogram>=3.13,<4
 httpx>=0.27,<1
 pydantic-settings>=2.6,<3
 aiofiles>=24,<25
+# Pinned: the bot and browser/login must share one Chromium build for the profile.
+playwright==1.66.0

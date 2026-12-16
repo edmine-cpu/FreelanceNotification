@@ -91,6 +91,39 @@ docker compose --project-name freelancenotifycation \
   up -d --no-build --pull never bot
 ```
 
+## Автоотклик через браузер
+
+Для проектов с решением проверки «core» бот генерирует отклик. Если в нём нет пропусков
+(строки `[ ]` для кейса, отсутствующей цены или срока), он отправляет ставку на
+Freelancehunt через Chromium в своём контейнере. Chromium работает с окном на
+виртуальном экране Xvfb, потому что headless-режим Cloudflare блокирует. После отправки
+бот пишет «Отклик сделан». Если отправить не удалось, приходит готовый текст и причина;
+снимок последней ошибки сохраняется в `data/browser/last_error.png`.
+
+Включение выполняется в `.env`: `FH_AUTO_SUBMIT=true`, лимит задаёт
+`FH_AUTO_SUBMIT_DAILY_LIMIT` (по умолчанию 20 в сутки). Профиль с входом хранится
+в `data/browser/freelancehunt`.
+
+Когда бот сообщает, что сессия истекла или появилась проверка Cloudflare, войдите заново
+через экран браузера:
+
+```sh
+# на VPS: собрать помощника входа поверх текущего образа бота и запустить его
+cd /opt/FreelanceNotification
+docker build --build-arg BOT_IMAGE="$(docker inspect fh-bots-notifier --format '{{.Config.Image}}')" \
+  -t fh-browser-login browser/login
+docker run -d --name fh-browser-login --init --shm-size=512m -p 127.0.0.1:6080:6080 \
+  -v /opt/FreelanceNotification/data/browser/freelancehunt:/profile fh-browser-login
+
+# на Mac: открыть туннель и затем http://localhost:6080/vnc.html
+ssh -N -L 6080:127.0.0.1:6080 freelancenotify-prod
+
+# после входа на VPS: сохранить сессию и освободить место
+docker stop -t 20 fh-browser-login && docker rm fh-browser-login && docker rmi fh-browser-login
+```
+
+Пока открыт помощник входа, автоотклик может не сработать: профиль один.
+
 ## Установка или обновление самого механизма деплоя
 
 Требуются Docker с Compose, Git, Python 3.12+, systemd и существующая установка бота

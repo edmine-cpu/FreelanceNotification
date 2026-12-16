@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 from collections.abc import Callable
 from dataclasses import replace
@@ -8,6 +9,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 
 from app.ai import BidGenerationError, BidGenerator, OrderScreener
 from app.ai.policy import ai_allowed
+from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid
 from app.config import Settings, build_category, parse_skill_ids
 from app.projects import Project
 from app.source import FreelancehuntSource
@@ -50,6 +52,7 @@ class NotifierLoop:
         bid_generator: BidGenerator | None = None,
         user_id: int | None = None,
         bid_generator_factory: Callable[[], BidGenerator | None] | None = None,
+        bidder: BrowserBidder | None = None,
     ) -> None:
         self._bot = bot
         self._store = store
@@ -64,6 +67,9 @@ class NotifierLoop:
         self._bid_generator = bid_generator if ai_allowed(user_id) else None
         # Created lazily, only when a "core" order actually needs a bid.
         self._bid_generator_factory = bid_generator_factory if ai_allowed(user_id) else None
+        # Places complete bids for "core" orders on Freelancehunt (owner only).
+        self._bidder = bidder if ai_allowed(user_id) else None
+        self._user_id = user_id
 
     async def run(self, stop_event: asyncio.Event) -> None:
         log.info("starting notifier loop, interval=%ss", self._settings.poll_interval)
@@ -264,7 +270,7 @@ class NotifierLoop:
             return False
         log.info("sent project %s: %s", project.id, project.title)
         if (self._screen_tiers.pop(project.id, "") == "core"
-                and getattr(self._settings, "ai_auto_bid", False)):
+                and (getattr(self._settings, "ai_auto_bid", False) or self._bidder is not None)):
             generator = self._bid_generator
             if generator is None and self._bid_generator_factory is not None:
                 generator = self._bid_generator_factory()
@@ -276,13 +282,36 @@ class NotifierLoop:
         return True
 
     async def _auto_bid(self, generator: BidGenerator, project: Project, reply_to: int | None) -> None:
-        """Generate the bid for a matching order and reply to its notification,
-        so it can be copied without waiting for a button press."""
+        """Generate the bid for a matching order and reply to its notification.
+        With a signed-in browser a complete bid is also placed on Freelancehunt;
+        otherwise it waits to be copied by hand."""
         try:
             result = await generator.generate_bid(project, operation_id=f"auto:{project.id}")
+            note = ""
+            if self._bidder is not None:
+                gap = bid_gap(result)
+                if gap:
+                    note = f"⚠️ Автоотклик не отправлен: {gap}."
+                else:
+                    try:
+                        await self._bidder.submit(order_from_bid(project.url, result))
+                    except BidSubmitError as exc:
+                        note = f"⚠️ Автоотклик не отправлен: {exc}"
+                        if exc.reason == "session":
+                            note += " Войдите в Freelancehunt заново через экран браузера на VPS."
+                    else:
+                        generator.store.mark_bid_sent(self._user_id, project.id)
+                        await self._bot.send_message(
+                            chat_id=self._settings.telegram_chat_id,
+                            text="✅ <b>Отклик сделан</b>\n\n" + formatting.format_bid(result["rendered"]),
+                            parse_mode="HTML",
+                            reply_to_message_id=reply_to,
+                            reply_markup=keyboards.hide_keyboard(),
+                        )
+                        return
             await self._bot.send_message(
                 chat_id=self._settings.telegram_chat_id,
-                text=formatting.format_bid(result["rendered"]),
+                text=(html.escape(note) + "\n\n" if note else "") + formatting.format_bid(result["rendered"]),
                 parse_mode="HTML",
                 reply_to_message_id=reply_to,
                 reply_markup=keyboards.regen_bid_keyboard(

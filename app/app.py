@@ -10,6 +10,7 @@ from app.ai.store import AIStore
 from app.ai.cases import ensure_cases_json
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.prompt_store import upgrade_stock_prompts
+from app.browser import BrowserBidder
 from app.notifier.outcomes import OutcomeTracker
 from app.notifier.public import PublicNotifier
 from app.rates import RatesProvider
@@ -80,7 +81,11 @@ async def run(settings: Settings) -> None:
         return generators[user.user_id]
 
     dispatcher = build_dispatcher(settings, registry, generator_for, source, ai_store=ai_store)
-    notifier = PublicNotifier(bot, registry, source, settings, generator_for, screener)
+    bidder = None
+    if settings.fh_auto_submit and settings.ai_active:
+        bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit)
+        log.info("auto submit on: profile %s, signed in=%s", settings.fh_browser_profile, bidder.signed_in())
+    notifier = PublicNotifier(bot, registry, source, settings, generator_for, screener, bidder=bidder)
 
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)

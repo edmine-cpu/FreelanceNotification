@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramRetryAfter
 
 from app.ai import BidGenerator, OrderScreener
 from app.ai.policy import ai_allowed
+from app.browser import BrowserBidder
 from app.config import Settings, build_category
 from app.source import FreelancehuntSource
 from app.storage.users import UserContext, UserRegistry
@@ -54,6 +55,7 @@ class PublicNotifier:
         settings: Settings,
         generator_factory: Callable[[UserContext], BidGenerator | None],
         legacy_screener: OrderScreener | None = None,
+        bidder: BrowserBidder | None = None,
     ) -> None:
         self._bot = PacedBot(bot)
         self._registry = registry
@@ -61,6 +63,7 @@ class PublicNotifier:
         self._settings = settings
         self._generator_factory = generator_factory
         self._legacy_screener = legacy_screener
+        self._bidder = bidder
         self._slots = asyncio.Semaphore(8)
         self._cleaner = ClosedProjectsCleaner(source, settings.state_file.parent / "closed_checks.json")
 
@@ -109,6 +112,7 @@ class PublicNotifier:
                         screener=self._legacy_screener if owner else None,
                         bid_generator_factory=(lambda user=user: self._generator_factory(user)) if owner else None,
                         user_id=user.user_id,
+                        bidder=self._bidder if owner else None,
                     )
                     await notifier._tick(selected, successful_skills & categories.keys())
                 except Exception:
