@@ -50,7 +50,8 @@ class OutcomeTracker:
                 continue
             outcome = outcome_for(status_id, winner, self._login)
             self._store.set_bid_outcome(self._user_id, row["project_id"], outcome, winner)
-            if outcome in ("won", "lost") and row["sent"]:
+            # A lost bid is only counted in the statistics: the owner asked not to hear about it.
+            if outcome == "won" and row["sent"]:
                 await self._notify(row, outcome)
 
     async def _notify(self, row: dict, outcome: str) -> None:

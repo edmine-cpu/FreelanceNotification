@@ -96,6 +96,7 @@ class BidLogTests(unittest.IsolatedAsyncioTestCase):
         self.log("2", "bot:M", "3000 UAH")
         self.log("3", "parsing:S")
         self.assertTrue(self.store.mark_bid_sent(AI_OWNER_ID, "1"))
+        self.assertTrue(self.store.mark_bid_sent(AI_OWNER_ID, "2"))  # lost: counted, no message
         self.assertFalse(self.store.mark_bid_sent(AI_OWNER_ID, "404"))
         outcomes = {"1": (14, "edmine"), "2": (14, "rival"), "3": (11, None)}
         source = Mock(my_login=AsyncMock(return_value="edmine"),
