@@ -18,6 +18,7 @@ from app.ai.cases import MAX_CASES_BYTES, CasesJsonError, write_cases_json
 from app.ai.prompt_store import PromptJsonError, read_prompt_json, write_prompt_json
 from app.ai.policy import ai_allowed, ACCESS_DENIED
 from app.ai.store import AIStore
+from app.telegram.bid_status import bid_placed
 from app.source import FreelancehuntSource
 from app.storage import StateStore
 
@@ -690,6 +691,7 @@ async def handle_show_project(
     settings: Settings,
     store: StateStore,
     ai_store: AIStore | None = None,
+    source: FreelancehuntSource | None = None,
 ) -> None:
     if not await _ensure_callback_allowed(callback, settings):
         return
@@ -700,7 +702,7 @@ async def handle_show_project(
         return
 
     owner = ai_allowed(callback.from_user.id)
-    placed = bool(owner and ai_store is not None and ai_store.bid_sent(callback.from_user.id, project.id))
+    placed = owner and await bid_placed(ai_store, source, callback.from_user.id, project)
     text = formatting.format_project_notification(project, bid_placed=placed if owner else None)
     try:
         await callback.message.answer(

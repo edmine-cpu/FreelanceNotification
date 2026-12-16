@@ -21,6 +21,7 @@ from app.llm import QuotaExceededError
 from app.source import FreelancehuntSource
 from app.storage import StateStore
 from .. import formatting, keyboards
+from ..bid_status import bid_placed
 
 router = Router(name="ai_actions")
 log = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ async def project_link(message: Message, store: StateStore, source: Freelancehun
                              else "Проект не найден на Freelancehunt.")
         return
     await store.add_manual_project(project)
-    placed = ai_store.bid_sent(message.from_user.id, project.id)
+    placed = await bid_placed(ai_store, source, message.from_user.id, project)
     await message.answer(formatting.format_project_notification(project, bid_placed=placed),
                          reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True, bid_placed=placed))
 
@@ -213,7 +214,7 @@ def bid_keyboard(project_id: str, result: dict):
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_PLACE_PREFIX))
 async def place_bid(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
-                    bidder: BrowserBidder | None = None):
+                    bidder: BrowserBidder | None = None, source: FreelancehuntSource | None = None):
     """Post the generated bid on Freelancehunt through the signed-in browser."""
     if not await _guard(callback, need_generator=False):
         return
@@ -227,7 +228,7 @@ async def place_bid(callback: CallbackQuery, settings: Settings, store: StateSto
     if bidder is None:
         await callback.answer("Отправка через браузер выключена на сервере (FH_AUTO_SUBMIT).", show_alert=True)
         return
-    if ai_store.bid_sent(user_id, project_id):
+    if await bid_placed(ai_store, source, user_id, project):
         await callback.answer("Отклик по этому проекту уже сделан.", show_alert=True)
         return
     gap = bid_gap(result)

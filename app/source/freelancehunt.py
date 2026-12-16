@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -9,6 +10,9 @@ from app.projects import Category, Project
 log = logging.getLogger(__name__)
 
 API_BASE = "https://api.freelancehunt.com/v2"
+# Pages of the account's own bids read per check (10 bids per page, newest first).
+MY_BIDS_MAX_PAGES = 5
+MY_BIDS_CACHE_SEC = 60
 WEB_PROJECT_URL = "https://freelancehunt.com/project/{id}.html"
 
 
@@ -30,6 +34,9 @@ class FreelancehuntSource:
         self._page_size = page_size
         self.successful_skill_ids: set[int] = set()
         self._request_slots = asyncio.Semaphore(5)
+        # (monotonic time, oldest bid time read, project ids with the account's bid)
+        self._my_bids: tuple[float, int, set[str]] | None = None
+        self._my_bids_lock = asyncio.Lock()
         self._client = httpx.AsyncClient(
             base_url=API_BASE,
             timeout=timeout,
@@ -84,6 +91,36 @@ class FreelancehuntSource:
             resp = await self._client.get("/my/profile")
         resp.raise_for_status()
         return resp.json()["data"]["attributes"]["login"]
+
+    async def has_my_bid(self, project_id: str, published_ts: int = 0) -> bool:
+        """Whether the token's account has a bid on the project, placed in the
+        bot or by hand on the site. Withdrawn bids do not count. Reads the
+        newest bids back to the project's publication; cached for a minute."""
+        async with self._my_bids_lock:
+            cached = self._my_bids
+            fresh = cached and time.monotonic() - cached[0] < MY_BIDS_CACHE_SEC
+            if not (fresh and (project_id in cached[2] or cached[1] <= published_ts)):
+                self._my_bids = await self._read_my_bids(published_ts)
+            return project_id in self._my_bids[2]
+
+    async def _read_my_bids(self, since_ts: int) -> tuple[float, int, set[str]]:
+        ids: set[str] = set()
+        oldest = int(time.time())
+        for page in range(1, MY_BIDS_MAX_PAGES + 1):
+            async with self._request_slots:
+                resp = await self._client.get("/my/bids", params={"page[number]": page})
+            resp.raise_for_status()
+            body = resp.json()
+            for item in body.get("data") or []:
+                attrs = item.get("attributes") or {}
+                if attrs.get("status") != "revoked" and (attrs.get("project") or {}).get("id"):
+                    ids.add(str(attrs["project"]["id"]))
+                published, _ = _format_published(attrs.get("published_at"))
+                if published:
+                    oldest = min(oldest, published)
+            if not (body.get("links") or {}).get("next") or (since_ts and oldest < since_ts):
+                break
+        return time.monotonic(), oldest, ids
 
     async def fetch_project(self, project_id: str) -> Project | None:
         """One project by id, tagged with its first watched skill (or its first skill)."""
