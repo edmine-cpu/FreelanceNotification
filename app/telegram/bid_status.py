@@ -26,7 +26,7 @@ async def bid_placed(ai_store: AIStore | None, source, user_id: int, project: Pr
     return found
 
 
-FULL_NOTICE = f"На проекте уже {MAX_BIDS} ставок, Freelancehunt больше не принимает новые."
+FULL_NOTICE = f"На проекте уже {MAX_BIDS} откликов, Freelancehunt больше не принимает новые."
 
 
 async def bids_full_now(source, project: Project) -> bool:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -43,6 +44,8 @@ class StateStore:
         self._category_names: dict[int, str] = {}
         self._profile: dict[str, str] = {"name": "", "portfolio_url": ""}
         self._active = True
+        # Interface preferences set from the bot (autopilot mode, limits, ...).
+        self._prefs: dict = {}
         self._load_sync()
 
     def _load_sync(self) -> None:
@@ -76,6 +79,8 @@ class StateStore:
                 for key in ("name", "portfolio_url")
             }
         self._active = data.get("active", True) is not False
+        raw_prefs = data.get("prefs", {})
+        self._prefs = dict(raw_prefs) if isinstance(raw_prefs, dict) else {}
         self._apply_category_names_to_projects()
 
     async def _persist_locked(self) -> None:
@@ -92,6 +97,7 @@ class StateStore:
             "category_names": self._category_names,
             "profile": self._profile,
             "active": self._active,
+            "prefs": self._prefs,
         }
         tmp = self._path.with_suffix(".tmp")
         async with aiofiles.open(tmp, "w", encoding="utf-8") as f:
@@ -199,14 +205,52 @@ class StateStore:
 
     async def set_active(self, active: bool) -> None:
         async with self._lock:
-            if self._active == active and self._path.exists():
+            paused = "pause_until" in self._prefs
+            if self._active == active and self._path.exists() and not (active and paused):
                 return
             self._active = active
+            if active:
+                self._prefs.pop("pause_until", None)
+            await self._persist_locked()
+
+    async def pause(self, until: float | None = None) -> None:
+        """Stop notifications until the given time, or until resumed."""
+        async with self._lock:
+            self._active = False
+            if until is None:
+                self._prefs.pop("pause_until", None)
+            else:
+                self._prefs["pause_until"] = float(until)
             await self._persist_locked()
 
     async def is_active(self) -> bool:
         async with self._lock:
+            until = self._prefs.get("pause_until")
+            if not self._active and isinstance(until, (int, float)) and until <= time.time():
+                # A timed pause has run out: resume without anyone asking.
+                self._active = True
+                self._prefs.pop("pause_until", None)
+                await self._persist_locked()
             return self._active
+
+    def is_fresh(self) -> bool:
+        """True until the first projects were delivered or seen: a new user."""
+        return not self._watermarks and not self._seen_ids
+
+    async def prefs(self) -> dict:
+        async with self._lock:
+            return dict(self._prefs)
+
+    async def update_prefs(self, **values) -> dict:
+        """Set preferences; a None value removes the key (back to the default)."""
+        async with self._lock:
+            for key, value in values.items():
+                if value is None:
+                    self._prefs.pop(key, None)
+                else:
+                    self._prefs[key] = value
+            await self._persist_locked()
+            return dict(self._prefs)
 
     async def category_names(self, fallback: dict[int, str] | None = None) -> dict[int, str]:
         async with self._lock:
@@ -222,6 +266,12 @@ class StateStore:
             self._category_names[skill_id] = clean_name
             self._apply_category_names_to_projects()
             await self._persist_locked()
+
+    async def reset_category_name(self, skill_id: int) -> None:
+        """Drop the user's own name for a category; the standard one shows again."""
+        async with self._lock:
+            if self._category_names.pop(skill_id, None) is not None:
+                await self._persist_locked()
 
     async def muted_skill_ids(self) -> set[int]:
         async with self._lock:

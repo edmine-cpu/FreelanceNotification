@@ -31,12 +31,14 @@ class FailingSession(RecordingSession):
     fail_bid = False
 
     async def make_request(self, bot, method, timeout=None):
-        if self.fail_edit and method.__api_method__ == "editMessageText":
+        edit = method.__api_method__ == "editMessageText"
+        # The "rewriting…" status may fail silently; the test is about the result itself.
+        if self.fail_edit and edit and "Переписываю" not in method.text:
             self.fail_edit = False
             raise TelegramBadRequest(method=method, message="temporary edit failure")
-        if self.fail_bid and method.__api_method__ == "sendMessage" and "Ориентировочные цена" in method.text:
+        if self.fail_bid and edit and "Черновик готов" in method.text:
             self.fail_bid = False
-            raise TelegramBadRequest(method=method, message="temporary send failure")
+            raise TelegramBadRequest(method=method, message="temporary edit failure")
         return await super().make_request(bot, method, timeout)
 
 
@@ -137,13 +139,18 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(callback=place)
         bidder.submit.assert_awaited_once()
         self.assertTrue(self.store.bid_sent(AI_OWNER_ID, "42"))
-        self.assertIn("Отклик сделан", self.session.requests[-1].text)
+        sent = self.session.requests[-1]
+        self.assertEqual((sent.__api_method__, sent.message_id), ("editMessageText", 300))
+        self.assertIn("✅ <b>Отклик отправлен</b>", sent.text)
+        self.assertIn("<pre>Вариант 1", sent.text)
+        self.assertEqual(bidder.submit.await_args.kwargs, {"daily_limit": 20})
         await self.feed(callback=place)
         bidder.submit.assert_awaited_once()
         await self.feed(callback="show:42")
         card = [r for r in self.session.requests if "Отклик" in (getattr(r, "text", None) or "")][-1]
-        self.assertIn("✅ <b>Отклик сделан</b>", card.text)
-        self.assertNotIn("gen:42", [b.callback_data for row in card.reply_markup.inline_keyboard for b in row])
+        self.assertIn("✅ <b>Отклик отправлен</b>", card.text)
+        self.assertFalse([b.callback_data for row in card.reply_markup.inline_keyboard for b in row
+                          if (b.callback_data or "").startswith(("gen:", "cgen"))])
 
     async def test_place_bid_failure_keeps_bid_unsent(self):
         from app.browser import BidSubmitError
@@ -152,7 +159,12 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(callback="gen:42")
         await self.feed(callback=self.latest_callback("place:42:"))
         self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
-        self.assertIn("Сессия Freelancehunt истекла", self.session.requests[-1].text)
+        failed = self.session.requests[-1]
+        self.assertIn("Отклик не отправлен</b>: нужен вход в Freelancehunt", failed.text)
+        self.assertIn("<pre>Вариант 1", failed.text)
+        buttons = [b.callback_data for row in failed.reply_markup.inline_keyboard for b in row]
+        self.assertEqual(buttons[0], self.latest_callback("place:42:"))
+        self.assertIn("sent:42", buttons)
 
     async def test_generate_and_place_posts_complete_bid(self):
         bidder = Mock(submit=AsyncMock())
@@ -160,7 +172,8 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(callback="genplace:42")
         bidder.submit.assert_awaited_once()
         self.assertTrue(self.store.bid_sent(AI_OWNER_ID, "42"))
-        self.assertTrue(any("Отклик сделан" in (getattr(r, "text", None) or "") for r in self.session.requests))
+        self.assertIn("Готовлю и отправляю", self.session.requests[-2].text)
+        self.assertIn("✅ <b>Отклик отправлен</b>", self.session.requests[-1].text)
         await self.feed(callback="genplace:42")
         bidder.submit.assert_awaited_once()
 
@@ -180,13 +193,16 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
                      for row in r.reply_markup.inline_keyboard for b in row]
             return texts
         await self.feed(callback="todo:0")
-        self.assertIn("show:42", shown())
-        self.assertNotIn("show:43", shown())
+        self.assertIn("open:42:t0", shown())
+        self.assertNotIn("open:43:t0", shown())
+        # The count is remembered for the main screen.
+        await self.feed(callback="start")
+        self.assertIn("Без отклика: <b>1</b>", self.session.requests[-2].text)
         self.store.log_bid(AI_OWNER_ID, project(), {"tier": "8"})
         self.store.mark_bid_sent(AI_OWNER_ID, "42")
         self.session.requests.clear()
         await self.feed(callback="todo:0")
-        self.assertNotIn("show:42", shown())
+        self.assertNotIn("open:42:t0", shown())
 
     async def test_todo_list_is_owner_only(self):
         self.dp["screener"] = Mock(screen=AsyncMock())
@@ -202,8 +218,9 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         pending = await self.begin()
         self.assertEqual(len(self.calls), 1)
         prompt = self.session.requests[-1]
-        self.assertEqual(prompt.text, "Напишите корректировки для AI")
-        self.assertEqual([b.text for row in prompt.reply_markup.inline_keyboard for b in row], ["Пропустить", "Отмена"])
+        self.assertIn("Что поправить в тексте?", prompt.text)
+        self.assertEqual([b.text for row in prompt.reply_markup.inline_keyboard for b in row],
+                         ["🔄 Просто другой вариант", "✖️ Отмена"])
         before = pending["previous"]["quote"]
         await self.feed(text="Короче, добавь вопрос про API")
         self.assertEqual(len(self.calls), 2)
@@ -212,6 +229,10 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target["previous_bid"], pending["previous"]["rendered"])
         self.assertEqual(self.session.requests[-1].__api_method__, "editMessageText")
         self.assertEqual(self.session.requests[-1].message_id, 300)
+        self.assertIn("Черновик готов", self.session.requests[-1].text)
+        # The question and the owner's answer are removed once the new text is in place.
+        deleted = [r.message_id for r in self.session.requests if r.__api_method__ == "deleteMessage"]
+        self.assertEqual(len(deleted), 2)
         await self.feed(callback=self.latest_regen())
         next_pending = self.store.waiting_revision(AI_OWNER_ID)
         self.assertEqual(next_pending["previous"]["quote"], before)
@@ -226,7 +247,8 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
             await self.feed(text=invalid)
             self.assertEqual(len(self.calls), 1)
             self.assertEqual(self.store.waiting_revision(AI_OWNER_ID)["id"], pending["id"])
-        self.assertIn("меняет только текст", self.session.requests[-1].text)
+        self.assertIn("Переписываю только текст", self.session.requests[-1].text)
+        self.assertEqual(self.session.requests[-1].__api_method__, "editMessageText")
 
     async def test_cancel_commands_menus_expiry_stale_buttons_and_project_switch(self):
         pending = await self.begin()
@@ -326,9 +348,10 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         for command in ["/start", "/settings", "/ai_usage"]:
             await self.feed(text=command, uid=111)
         await self.feed(callback="show:42", uid=111)
-        request = self.session.requests[-2]  # send followed by callback answer
-        self.assertEqual(request.__api_method__, "sendMessage")
-        self.assertFalse(any((b.callback_data or "").startswith("gen:") for row in request.reply_markup.inline_keyboard for b in row))
+        request = self.session.requests[-2]  # the card drawn in place, followed by callback answer
+        self.assertEqual(request.__api_method__, "editMessageText")
+        self.assertFalse(any((b.callback_data or "").startswith(("gen:", "cgen", "genplace:"))
+                             for row in request.reply_markup.inline_keyboard for b in row))
         self.assertEqual(self.calls, [])
         self.factory.assert_not_called()
         self.assertEqual(self.other.system_prompt_path.read_bytes(), original)

@@ -109,10 +109,17 @@ class CasesFileTests(unittest.TestCase):
             self.assertEqual(custom.read_text(), "Мой стиль")
             self.assertEqual(json.loads(examples.read_text()), {"examples": []})
 
-    def test_missing_case_warning_button(self):
-        rows = keyboards.regen_bid_keyboard("7", "v", needs_case=True).inline_keyboard
-        self.assertIn("заполни строку", rows[0][0].text)
-        self.assertNotIn("заполни", keyboards.regen_bid_keyboard("7", "v").inline_keyboard[0][0].text)
+    def test_missing_case_is_explained_in_the_text_not_by_a_button(self):
+        from app.projects import Project
+        from app.telegram import views
+        project = Project("7", "https://freelancehunt.com/project/x/7.html", "CRM", "", "", "", "", 0)
+        result = {"rendered": "Здравствуйте.\n\n[Делал похожий сервис для ...]", "version": "v", "needs_case": True}
+        text, markup = views.draft_view(project, result, can_submit=True)
+        self.assertIn("Нет похожего кейса. Допиши строку в квадратных скобках", text)
+        data = [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+        self.assertIn("sent:7", data)
+        self.assertFalse([item for item in data if item.startswith("place:")])
+        self.assertNotIn("noop", data)
 
 
 class Client:

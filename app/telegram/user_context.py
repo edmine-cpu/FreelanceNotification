@@ -12,6 +12,8 @@ from app.storage.users import UserContext, UserRegistry
 from app.ai.policy import ai_allowed
 from app.ai.store import AIStore
 
+from . import keyboards
+
 
 class UserContextMiddleware(BaseMiddleware):
     def __init__(
@@ -35,7 +37,7 @@ class UserContextMiddleware(BaseMiddleware):
         elif isinstance(event, CallbackQuery):
             message, sender = event.message, event.from_user
             if message is not None and not isinstance(message, Message):
-                await event.answer("Сообщение устарело. Открой свежий /start.", show_alert=True)
+                await event.answer("Сообщение устарело. Открой меню заново: /menu", show_alert=True)
                 return None
         else:
             return None
@@ -47,8 +49,13 @@ class UserContextMiddleware(BaseMiddleware):
             or message.chat.id != sender.id
         ):
             if isinstance(event, CallbackQuery):
-                await event.answer("Настройки доступны только в личном чате с ботом.", show_alert=True)
+                await event.answer("Бот работает только в личном чате.", show_alert=True)
             return None
+        if isinstance(event, CallbackQuery):
+            # Buttons of the previous interface open the screens that replaced them.
+            data_now = keyboards.canonical(event.data)
+            if data_now != event.data:
+                event = event.model_copy(update={"data": data_now})
         context = await self._registry.get(sender.id)
         if self._ai_store is not None:
             keep = isinstance(event, CallbackQuery) and (event.data or "").startswith(("regen:", "ai_skip:", "ai_cancel:", "ai_retry:"))

@@ -108,11 +108,15 @@ class MenuButtonTests(unittest.TestCase):
             return [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
         self.assertIn("todo:0", callbacks(keyboards.start_menu_keyboard([build_category(180)], ai_enabled=True)))
         self.assertNotIn("todo:0", callbacks(keyboards.start_menu_keyboard([build_category(180)])))
-        detail = callbacks(keyboards.project_detail_keyboard(BidPlacedTests.project, ai_enabled=True))
+        detail = callbacks(keyboards.project_detail_keyboard(BidPlacedTests.project, ai_enabled=True, can_submit=True))
         self.assertIn("genplace:7", detail)
         self.assertIn("gen:7", detail)
+        # Without a signed-in browser there is nothing to send with: only the draft is offered.
+        self.assertNotIn("genplace:7", callbacks(keyboards.project_detail_keyboard(BidPlacedTests.project, ai_enabled=True)))
         self.assertNotIn("genplace:7", callbacks(keyboards.project_detail_keyboard(
-            BidPlacedTests.project, ai_enabled=True, bid_placed=True)))
+            BidPlacedTests.project, ai_enabled=True, bid_placed=True, can_submit=True)))
+        card = callbacks(keyboards.project_card_keyboard(BidPlacedTests.project, "t2", can_bid=True, can_submit=True))
+        self.assertEqual(card, ["cgenplace:7:t2", "cgen:7:t2", "todo:2", "start"])
 
 
 if __name__ == "__main__":

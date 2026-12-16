@@ -1,0 +1,255 @@
+import asyncio
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from app import autopilot
+from app.ai.policy import AI_OWNER_ID
+from app.browser import BidSubmitError, BrowserBidder
+from app.browser.freelancehunt import BidOrder
+from app.notifier import loop as loop_module
+from app.notifier.loop import NotifierLoop
+from app.projects import Project
+from app.storage import StateStore
+
+URL = "https://freelancehunt.com/project/x/1.html"
+
+
+def project(skill_id=180):
+    return Project("1", URL, "CRM", "", "", "", "", 0, skill_id=skill_id)
+
+
+def bid():
+    return {"rendered": "Здравствуйте.\n\nЦена 300 $, срок 3-4 дня, начну сегодня. Пишите",
+            "version": "v1", "needs_case": False,
+            "quote": {"tier": "crm:M", "amount": "300", "currency": "USD", "deadline": "3-4",
+                      "fx_snapshot": {"UAH": "41.5"}}}
+
+
+class ResolveTests(unittest.TestCase):
+    def test_defaults_follow_the_server_configuration(self):
+        self.assertEqual(autopilot.resolve({}, default_limit=20, can_submit=True).mode, autopilot.MODE_AUTO)
+        self.assertEqual(autopilot.resolve({}, default_limit=20, can_submit=False).mode, autopilot.MODE_OFF)
+        draft = autopilot.resolve({}, default_limit=20, can_submit=False, draft_default=True)
+        self.assertEqual((draft.mode, draft.daily_limit), (autopilot.MODE_DRAFT, 20))
+
+    def test_saved_preferences_win_and_bad_values_are_ignored(self):
+        pilot = autopilot.resolve({"autopilot_mode": "draft", "autopilot_limit": 5, "autopilot_off_skills": [99, "x"]},
+                                  default_limit=20, can_submit=True)
+        self.assertEqual((pilot.mode, pilot.daily_limit, pilot.off_skill_ids), ("draft", 5, frozenset({99})))
+        self.assertEqual(pilot.decide(project(180), "core"), autopilot.ACT_DRAFT)
+        self.assertEqual(pilot.decide(project(99), "core"), autopilot.ACT_NONE)
+        broken = autopilot.resolve({"autopilot_mode": "x", "autopilot_limit": 0, "autopilot_off_skills": 7,
+                                    "autopilot_maybe": 1, "autopilot_min_budget": "5", "autopilot_pause_until": True},
+                                   default_limit=20, can_submit=True)
+        self.assertEqual((broken.mode, broken.daily_limit, broken.off_skill_ids), ("auto", 20, frozenset()))
+        self.assertEqual((broken.maybe, broken.min_budget, broken.pause_until), ("notify", 0, 0))
+
+    def test_decision_for_one_project(self):
+        auto = autopilot.resolve({}, default_limit=20, can_submit=True)
+        self.assertEqual(auto.decide(project(), "core"), autopilot.ACT_AUTO)
+        self.assertEqual(auto.decide(project(), "maybe"), autopilot.ACT_NONE)
+        self.assertEqual(auto.decide(project(), ""), autopilot.ACT_NONE)
+        no_browser = autopilot.resolve({"autopilot_mode": "auto"}, default_limit=20, can_submit=False)
+        self.assertEqual(no_browser.decide(project(), "core"), autopilot.ACT_DRAFT)
+        off = autopilot.resolve({"autopilot_mode": "off"}, default_limit=20, can_submit=True)
+        self.assertEqual(off.decide(project(), "core"), autopilot.ACT_NONE)
+        blocked = autopilot.resolve({"autopilot_blocked": "session"}, default_limit=20, can_submit=True)
+        self.assertEqual(blocked.decide(project(), "core"), autopilot.ACT_DRAFT)
+        maybe = autopilot.resolve({"autopilot_maybe": "draft"}, default_limit=20, can_submit=True)
+        self.assertEqual(maybe.decide(project(), "maybe"), autopilot.ACT_DRAFT)
+
+    def test_pause_runs_out(self):
+        paused = autopilot.resolve({"autopilot_pause_until": 2000.0}, default_limit=20, can_submit=True)
+        self.assertEqual(paused.decide(project(), "core", now=1000), autopilot.ACT_NONE)
+        self.assertEqual(paused.decide(project(), "core", now=3000), autopilot.ACT_AUTO)
+        forever = autopilot.resolve({"autopilot_pause_until": "inf"}, default_limit=20, can_submit=True)
+        self.assertTrue(forever.paused(now=10 ** 12))
+
+    def test_minimum_budget(self):
+        def with_budget(budget):
+            return Project("1", URL, "CRM", budget, "", "", "", 0, skill_id=180)
+
+        rates = {"UAH": 40.0, "EUR": 0.9}
+        pilot = autopilot.resolve({"autopilot_min_budget": 3000}, default_limit=20, can_submit=True)
+        self.assertEqual(pilot.decide(with_budget("5000 UAH"), "core", rates=rates), autopilot.ACT_AUTO)
+        self.assertEqual(pilot.decide(with_budget("2000 UAH"), "core", rates=rates), autopilot.ACT_NONE)
+        self.assertEqual(pilot.decide(with_budget("100 USD"), "core", rates=rates), autopilot.ACT_AUTO)
+        self.assertEqual(pilot.decide(with_budget("50 USD"), "core", rates=rates), autopilot.ACT_NONE)
+        self.assertEqual(pilot.decide(with_budget(""), "core", rates=rates), autopilot.ACT_AUTO)
+        strict = autopilot.resolve({"autopilot_min_budget": 3000, "autopilot_no_budget": False},
+                                   default_limit=20, can_submit=True)
+        self.assertEqual(strict.decide(with_budget(""), "core", rates=rates), autopilot.ACT_NONE)
+
+
+class PreferencesStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preferences_survive_a_restart_and_none_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            store = StateStore(path)
+            await store.update_prefs(autopilot_mode="draft", autopilot_limit=10)
+            await store.update_prefs(autopilot_limit=None)
+            self.assertEqual(await StateStore(path).prefs(), {"autopilot_mode": "draft"})
+
+
+class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def run_project(self, prefs, bidder, skill_id=180, tier="core"):
+        bot = AsyncMock()
+        bot.send_message.return_value = SimpleNamespace(message_id=555)
+        generator = Mock(generate_bid=AsyncMock(return_value=bid()), store=Mock())
+        screener = Mock(screen=AsyncMock(return_value=SimpleNamespace(allowed=True, tier=tier, reason="стек")))
+        self.prefs = dict(prefs)
+
+        async def update(**values):
+            self.prefs.update(values)
+
+        store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
+        notifier = NotifierLoop(bot, store, Mock(), SimpleNamespace(telegram_chat_id="1", ai_auto_bid=False),
+                                screener=screener, bid_generator=generator, user_id=AI_OWNER_ID, bidder=bidder)
+        self.allowed = await notifier._passes_primary_check(project(skill_id))
+        if self.allowed:
+            self.assertTrue(await notifier._send_project(project(skill_id)))
+            await asyncio.gather(*list(loop_module._BACKGROUND))
+        return bot, generator
+
+    @staticmethod
+    def buttons(markup):
+        return [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+
+    async def test_off_mode_only_notifies_with_buttons(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({"autopilot_mode": "off"}, bidder)
+        generator.generate_bid.assert_not_awaited()
+        bidder.submit.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
+        sent = bot.send_message.await_args.kwargs
+        self.assertIn("🎯 Подходит", sent["text"])
+        self.assertEqual(self.buttons(sent["reply_markup"]), ["genplace:1", "gen:1", "hide"])
+
+    async def test_draft_mode_prepares_the_bid_inside_the_notification(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({"autopilot_mode": "draft"}, bidder)
+        bidder.submit.assert_not_awaited()
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Готовлю отклик", bot.send_message.await_args.kwargs["text"])
+        edited = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edited["message_id"], 555)
+        self.assertIn("Черновик готов</b> · 300 USD · 3-4 дн.", edited["text"])
+        self.assertIn("<pre>Здравствуйте.", edited["text"])
+        self.assertIn("place:1:v1", self.buttons(edited["reply_markup"]))
+        generator.store.mark_bid_sent.assert_not_called()
+
+    async def test_auto_mode_sends_with_the_owners_limit(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({"autopilot_mode": "auto", "autopilot_limit": 5}, bidder)
+        self.assertEqual(bidder.submit.await_args.kwargs, {"daily_limit": 5})
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Отклик отправлен", bot.edit_message_text.await_args.kwargs["text"])
+        generator.store.mark_bid_sent.assert_called_once_with(AI_OWNER_ID, "1")
+
+    async def test_category_switched_off_for_autopilot_only_notifies(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({"autopilot_off_skills": [99]}, bidder, skill_id=99)
+        generator.generate_bid.assert_not_awaited()
+        self.assertEqual(bot.send_message.await_count, 1)
+
+    async def test_paused_autopilot_only_notifies(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({"autopilot_pause_until": "inf"}, bidder)
+        generator.generate_bid.assert_not_awaited()
+
+    async def test_maybe_projects_follow_the_owners_choice(self):
+        bidder = Mock(submit=AsyncMock())
+        bot, generator = await self.run_project({}, bidder, tier="maybe")
+        generator.generate_bid.assert_not_awaited()
+        self.assertIn("🤔 Под вопросом: стек", bot.send_message.await_args.kwargs["text"])
+        bot, generator = await self.run_project({"autopilot_maybe": "draft"}, bidder, tier="maybe")
+        generator.generate_bid.assert_awaited_once()
+        bidder.submit.assert_not_awaited()
+        bot, generator = await self.run_project({"autopilot_maybe": "skip"}, bidder, tier="maybe")
+        self.assertFalse(self.allowed)
+        bot.send_message.assert_not_awaited()
+
+    async def test_lost_sign_in_stops_the_autopilot_and_says_so_once(self):
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("session", "Сессия Freelancehunt истекла.")))
+        bot, generator = await self.run_project({}, bidder)
+        self.assertEqual(self.prefs["autopilot_blocked"], "session")
+        alert = bot.send_message.await_args_list[1].kwargs
+        self.assertIn("Автопилот остановлен", alert["text"])
+        self.assertIn("ap:unblock", self.buttons(alert["reply_markup"]))
+        draft = bot.edit_message_text.await_args.kwargs
+        self.assertIn("нужен вход", draft["text"])
+        self.assertIn("place:1:v1", self.buttons(draft["reply_markup"]))
+        # The next project is prepared without another browser start or alert.
+        bot, generator = await self.run_project(self.prefs, bidder)
+        self.assertEqual(bidder.submit.await_count, 1)
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("нужен вход", bot.edit_message_text.await_args.kwargs["text"])
+
+    async def test_daily_limit_is_announced_once_a_day(self):
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("limit", "Достигнут дневной лимит.")))
+        bot, _ = await self.run_project({"autopilot_limit": 5}, bidder)
+        self.assertIn("Лимит на сегодня исчерпан</b>: 5 из 5", bot.send_message.await_args_list[1].kwargs["text"])
+        self.assertIn("лимит на сегодня исчерпан", bot.edit_message_text.await_args.kwargs["text"])
+        bot, _ = await self.run_project(self.prefs, bidder)
+        self.assertEqual(bot.send_message.await_count, 1)
+
+    async def test_failed_preparation_leaves_a_retry_button(self):
+        from app.ai import BidGenerationError
+        bidder = Mock(submit=AsyncMock())
+        bot = AsyncMock()
+        bot.send_message.return_value = SimpleNamespace(message_id=555)
+        generator = Mock(generate_bid=AsyncMock(side_effect=BidGenerationError("ИИ не ответил.")), store=Mock())
+        screener = Mock(screen=AsyncMock(return_value=SimpleNamespace(allowed=True, tier="core", reason="")))
+        store = Mock(prefs=AsyncMock(return_value={}))
+        notifier = NotifierLoop(bot, store, Mock(), SimpleNamespace(telegram_chat_id="1"),
+                                screener=screener, bid_generator=generator, user_id=AI_OWNER_ID, bidder=bidder)
+        await notifier._passes_primary_check(project())
+        await notifier._send_project(project())
+        await asyncio.gather(*list(loop_module._BACKGROUND))
+        edited = bot.edit_message_text.await_args.kwargs
+        self.assertIn("Не получилось подготовить отклик: ИИ не ответил.", edited["text"])
+        self.assertEqual(self.buttons(edited["reply_markup"]), ["gen:1", "hide"])
+        self.assertIn("Не получилось подготовить", bot.send_message.await_args_list[1].kwargs["text"])
+
+    async def test_rejected_bid_is_reported_with_a_retry_button(self):
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("rejected", "Биржа не приняла отклик.")))
+        bot, generator = await self.run_project({}, bidder)
+        failed = bot.edit_message_text.await_args.kwargs
+        self.assertIn("Отклик не отправлен</b>: Биржа не приняла отклик.", failed["text"])
+        self.assertEqual(self.buttons(failed["reply_markup"])[0], "place:1:v1")
+        self.assertIn("не отправился", bot.send_message.await_args_list[1].kwargs["text"])
+        self.assertNotIn("autopilot_blocked", self.prefs)
+        generator.store.mark_bid_sent.assert_not_called()
+
+
+class DailyCounterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_counter_survives_a_restart_and_respects_the_given_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            (profile / "Default").mkdir(parents=True)
+            (profile / "Default" / "Cookies").write_text("x")
+            order = BidOrder(URL, "text", Decimal("300"), "USD", 4)
+
+            async def submit(bidder, **kwargs):
+                with patch.object(BrowserBidder, "_run", AsyncMock()), \
+                        patch.dict("os.environ", {"DISPLAY": ":1"}):
+                    await bidder.submit(order, **kwargs)
+
+            first = BrowserBidder(profile, daily_limit=20)
+            await submit(first)
+            await submit(first)
+            restarted = BrowserBidder(profile, daily_limit=20)
+            self.assertEqual(restarted.sent_today(), 2)
+            with self.assertRaises(BidSubmitError) as raised:
+                await submit(restarted, daily_limit=2)
+            self.assertEqual(raised.exception.reason, "limit")
+            await submit(restarted, daily_limit=3)
+            self.assertEqual(restarted.sent_today(), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

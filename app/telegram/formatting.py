@@ -1,160 +1,141 @@
-import html
+"""Every text the bot shows. One word per notion: "отклик" (a bid), "черновик"
+(a prepared bid that is not sent yet), "ИИ", "биржа"; the user is "ты"."""
 
-from app.projects import Project
+import html
+import re
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from app import autopilot
+from app.projects import Category, Project
 
 MAX_DESC = 300
+CARD_DESC = 1000
+MESSAGE_BUDGET = 4000
 
 
-def _category_label(value: str) -> str:
-    """Keep menu summaries within Telegram's UTF-16 text budget."""
-    value = value or "пока не выбраны"
+def plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(n) % 100
+    if 10 < n < 20:
+        return many
+    n %= 10
+    return one if n == 1 else few if 1 < n < 5 else many
+
+
+def telegram_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _clip_units(text: str, limit: int) -> str:
+    """Cut by Telegram's own measure (UTF-16 units), where an emoji counts as two."""
     size = 0
-    for index, char in enumerate(value):
+    for index, char in enumerate(text):
         size += 2 if ord(char) > 0xFFFF else 1
-        if size > 1500:
-            return value[:index].rstrip() + "…"
-    return value
+        if size > limit:
+            return text[:index].rstrip() + "…"
+    return text
 
 
-BID_PLACED = "✅ <b>Отклик сделан</b>"
-BID_NOT_PLACED = "✖️ Отклик не сделан"
+def duration(seconds: float) -> str:
+    """"2 ч 40 мин", for the time a pause still lasts."""
+    minutes = max(1, int(seconds + 59) // 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours and minutes:
+        return f"{hours} ч {minutes} мин"
+    return f"{hours} ч" if hours else f"{minutes} мин"
 
 
-def format_project_notification(project: Project, maybe_note: str | None = None,
-                                bid_placed: bool | None = None) -> str:
-    """maybe_note is set when the AI filter is unsure; "" means no reason given.
-    bid_placed adds the bid status line (owner only); None leaves it out."""
-    parts = [f'🆕 <a href="{html.escape(project.url, quote=True)}"><b>{html.escape(project.title)}</b></a>']
-
-    if project.budget:
-        parts.append(f"💰 <b>{html.escape(project.budget)}</b>")
-
-    if project.description:
-        snippet = project.description
-        if len(snippet) > MAX_DESC:
-            snippet = snippet[:MAX_DESC].rstrip() + "…"
-        parts.append(html.escape(snippet))
-
-    time_bits: list[str] = []
-    if project.relative_time:
-        time_bits.append(html.escape(project.relative_time))
-    if project.absolute_time and project.absolute_time != project.relative_time:
-        time_bits.append(f"({html.escape(project.absolute_time)})")
-    if time_bits:
-        parts.append("🕒 " + " ".join(time_bits))
-
-    if project.category_name:
-        category = html.escape(project.category_name)
-        if project.category_url:
-            category = f'<a href="{html.escape(project.category_url, quote=True)}">{category}</a>'
-        parts.append(f"📂 {category}")
-    if maybe_note is not None:
-        parts.append("🤔 <i>Под вопросом" + (f": {html.escape(maybe_note)}" if maybe_note else "") + "</i>")
-    if bid_placed is not None:
-        parts.append(BID_PLACED if bid_placed else BID_NOT_PLACED)
-    return "\n\n".join(parts)
+def categories_count(n: int) -> str:
+    return f"{n} {plural(n, 'категория', 'категории', 'категорий')}"
 
 
-def format_start_menu(category_label: str, *, ai_enabled: bool = False) -> str:
-    return (
-        "Привет! Я помогу следить за проектами на Freelancehunt.\n\n"
-        f"Твои категории: <b>{html.escape(_category_label(category_label))}</b>.\n\n"
-        "Открой ⚙️ Настройки: добавь категории по ID, укажи своё имя и ссылку на портфолио. "
-        "Там же можно задать названия категорий и уведомления. "
-        + ("Владельцу доступны промпт, примеры и /ai_usage. " if ai_enabled else "") +
-        "Все эти настройки действуют только для тебя.\n\n"
-        "📂 — проекты из истории; 🔴 — все проекты категории.\n"
-        + ("🎯 — подходящие проекты, на которые ещё нет твоей ставки.\n" if ai_enabled else "") +
-        "/settings — настройки · /cancel — отменить ввод\n"
-        "/stop — остановить уведомления · /start — возобновить"
-    )
+# --- A project's message: the notification and everything that happens to it ---
+
+STATUS_FITS = "🎯 Подходит"
+STATUS_PREPARING = "✍️ Готовлю отклик…"
+STATUS_PREPARING_AUTO = "⚡ Готовлю и отправляю отклик…"
+STATUS_SENDING = "📨 Отправляю отклик…"
+STATUS_REWRITING = "🔄 Переписываю…"
+STATUS_BELOW = "✍️ Отклик готовлю ниже, отдельным сообщением"
+BID_PLACED = "✅ <b>Отклик отправлен</b>"
+BID_MARKED = "✅ <b>Отмечен как отправленный</b>"
+NO_CASE_LINE = "⚠️ Нет похожего кейса. Допиши строку в квадратных скобках и отправь сам."
 
 
-def format_settings_menu(category_label: str, muted_count: int, profile: dict | None = None) -> str:
-    muted_line = f"\nОтключено уведомлений: <b>{muted_count}</b>" if muted_count else ""
-    profile = profile or {}
-    return (
-        "<b>Мои настройки</b>\n\nВсе изменения действуют только для тебя.\n\n"
-        f"Категории: {html.escape(_category_label(category_label))}{muted_line}\n"
-        f"Имя: {html.escape(profile.get('name') or 'не указано')}\n"
-        f"Портфолио: {html.escape(profile.get('portfolio_url') or 'не указано')}"
-    )
+def status_maybe(reason: str | None) -> str:
+    return "🤔 Под вопросом" + (f": {html.escape(reason)}" if reason else "")
 
 
-def format_profile(profile: dict) -> str:
-    return (
-        "<b>Моё имя и портфолио</b>\n\n"
-        f"Имя: {html.escape(profile.get('name') or 'не указано')}\n"
-        f"Портфолио: {html.escape(profile.get('portfolio_url') or 'не указано')}\n\n"
-        "ИИ использует эти данные только в твоих откликах. "
-        "Выбери, что изменить. Для очистки поля отправь «-»."
-    )
+def status_tier(tier: str, maybe_note: str | None = None) -> str:
+    if tier == "core":
+        return STATUS_FITS
+    if tier == "maybe" or maybe_note is not None:
+        return status_maybe(maybe_note)
+    return ""
 
 
-def format_remove_categories(category_label: str) -> str:
-    return (
-        "<b>Удалить категорию</b>\n\n"
-        f"Твои категории: {html.escape(_category_label(category_label))}.\n"
-        "Нажми на категорию, чтобы убрать её из своей подписки."
-    )
+def quote_summary(result: dict) -> str:
+    """"300 USD · 3-4 дн." from the generated bid, for the status line."""
+    quote = result.get("quote") or {}
+    if not quote.get("amount") or not quote.get("currency"):
+        return ""
+    bits = [f"{quote['amount']} {quote['currency']}"]
+    if quote.get("deadline"):
+        bits.append(f"{quote['deadline']} дн.")
+    return " · ".join(html.escape(str(bit)) for bit in bits)
 
 
-def format_category_notifications(category_label: str) -> str:
-    return (
-        "<b>Уведомления категорий</b>\n\n"
-        f"Категории: {html.escape(_category_label(category_label))}\n"
-        "Нажми на категорию, чтобы включить или отключить уведомления."
-    )
+def status_draft(result: dict, note: str = "") -> str:
+    summary = quote_summary(result)
+    return "✍️ <b>Черновик готов</b>" + (f" · {summary}" if summary else "") + (f"\n{html.escape(note)}" if note else "")
 
 
-def format_category_names(category_label: str) -> str:
-    return (
-        "<b>Имена категорий</b>\n\n"
-        f"Категории: {html.escape(_category_label(category_label))}\n"
-        "Нажми на категорию, чтобы задать или изменить имя."
-    )
+def status_draft_gap(gap: str) -> str:
+    return (f"⚠️ <b>Черновик нужно дописать</b>: {html.escape(gap)}.\n"
+            "Скопируй текст, допиши и отправь на бирже.")
 
 
-def format_add_category_prompt() -> str:
-    return (
-        "<b>Добавить новую категорию</b>\n\n"
-        "Отправь ID категории Freelancehunt одним сообщением. "
-        "Например: 180 — разработка ботов, 99 — веб-программирование.\n"
-        "Можно добавить до 30 категорий. /cancel — отменить ввод."
-    )
+def clock(tz: str | None) -> str:
+    try:
+        return datetime.now(ZoneInfo(tz or "Europe/Kyiv")).strftime("%H:%M")
+    except Exception:
+        return time.strftime("%H:%M")
 
 
-def format_category_name_prompt(skill_id: int, current_name: str) -> str:
-    return (
-        "<b>Имя категории</b>\n\n"
-        f"ID: <code>{skill_id}</code>\n"
-        f"Сейчас: <b>{html.escape(current_name)}</b>\n\n"
-        "Отправь новое имя одним сообщением."
-    )
+def status_sent(tz: str | None, *, auto: bool = False) -> str:
+    return f"{BID_PLACED} · {clock(tz)}" + (" · автопилот" if auto else "")
 
 
-def format_prompt_edit_prompt() -> str:
-    return (
-        "<b>Мои примеры откликов (JSON)</b>\n\n"
-        "Отправь новый JSON целиком одним сообщением. "
-        "Изменятся только твои примеры. /cancel — отменить ввод."
-    )
+def status_marked(tz: str | None) -> str:
+    return f"{BID_MARKED} · {clock(tz)}\nСообщу, когда заказчик выберет исполнителя."
 
 
-def format_cases_caption() -> str:
-    return (
-        "<b>Мои кейсы (досье)</b>\n\n"
-        "Из этого файла AI берёт похожие кейсы, цифры, гарантию и бонус для ставок. "
-        "Ничего вне файла он не придумывает. Исправь файл и загрузи его кнопкой ниже."
-    )
+def status_send_failed(reason: str) -> str:
+    return f"⚠️ <b>Отклик не отправлен</b>: {html.escape(reason)}"
 
 
-def format_cases_edit_prompt() -> str:
-    return (
-        "<b>Мои кейсы (досье)</b>\n\n"
-        "Отправь файл cases.json документом (или JSON текстом, если он короткий). "
-        "Старый файл заменится целиком. /cancel — отменить ввод."
-    )
+def status_prepare_failed(reason: str) -> str:
+    return f"⚠️ Не получилось подготовить отклик: {html.escape(reason)}"
+
+
+def status_rewrite_failed(reason: str) -> str:
+    return f"⚠️ Не получилось переписать: {html.escape(reason)}"
+
+
+def submit_error(exc: Exception) -> str:
+    """Why the browser could not post the bid, with what to do about it."""
+    reason = getattr(exc, "reason", "")
+    if reason == "session":
+        return ("нужен вход в Freelancehunt. Войди в аккаунт в браузере на сервере "
+                "и нажми «Повторить отправку».")
+    if reason == "limit":
+        return "дневной лимит откликов исчерпан. Его можно поднять: Автопилот → Лимит."
+    return str(exc)
 
 
 def format_bid(rendered: str) -> str:
@@ -162,19 +143,459 @@ def format_bid(rendered: str) -> str:
     return f"<pre>{html.escape(rendered)}</pre>"
 
 
-def format_settings_notice(text: str) -> str:
-    return f"<b>Настройки:</b>\n\n{html.escape(text)}"
+def project_head(project: Project, *, new: bool = False, desc_limit: int = MAX_DESC,
+                 with_time: bool = False) -> list[str]:
+    title = f'<a href="{html.escape(project.url, quote=True)}"><b>{html.escape(project.title)}</b></a>'
+    meta = [f"💰 {html.escape(project.budget)}" if project.budget else "💰 бюджет не указан"]
+    if project.category_name:
+        meta.append(f"📂 {html.escape(project.category_name)}")
+    if project.relative_time:
+        when = html.escape(project.relative_time)
+        if with_time and project.absolute_time and project.absolute_time != project.relative_time:
+            when += f" ({html.escape(project.absolute_time)})"
+        meta.append(f"🕒 {when}")
+    parts = [("🆕 " if new else "") + title + "\n" + " · ".join(meta)]
+    if desc_limit and project.description:
+        parts.append(html.escape(_clip(project.description, desc_limit)))
+    return parts
+
+
+def format_project_message(project: Project, *, status: str = "", bid: str | None = None,
+                           bid_html: str | None = None, new: bool = False,
+                           desc_limit: int = MAX_DESC, with_time: bool = False) -> str:
+    """The project with its current status and, once prepared, the bid's text.
+    A long bid drops the description rather than hit Telegram's limit."""
+    block = bid_html if bid_html is not None else (format_bid(bid) if bid else "")
+
+    def build(limit: int) -> str:
+        parts = project_head(project, new=new, desc_limit=limit, with_time=with_time)
+        return "\n\n".join(part for part in (*parts, status, block) if part)
+
+    text = build(desc_limit)
+    return text if telegram_length(text) <= MESSAGE_BUDGET else build(0)
+
+
+def format_project_notification(project: Project, maybe_note: str | None = None,
+                                bid_placed: bool | None = None, *, tier: str = "",
+                                status: str | None = None) -> str:
+    """A new project's notification. status overrides the line under the
+    description; otherwise it says how well the project fits (owner only)."""
+    if status is None:
+        status = BID_PLACED if bid_placed else status_tier(tier, maybe_note)
+    return format_project_message(project, status=status, new=True)
+
+
+_PRE = re.compile(r"<pre>.*?</pre>", re.S)
+
+
+def bid_block_from(message_html: str) -> str | None:
+    """The bid block of an already sent message, to redraw it with a new status."""
+    match = _PRE.search(message_html or "")
+    return match.group(0) if match else None
+
+
+REVISION_PROMPT = (
+    "🔄 <b>Что поправить в тексте?</b>\n"
+    "Напиши одним сообщением. Например: «короче», «без вопросов в конце», "
+    "«упомяни опыт с платежами». Цена и срок останутся прежними."
+)
+REVISION_BAD_TEXT = ("⚠️ Нужен обычный текст до 2000 знаков. Напиши ещё раз "
+                     "или нажми «Просто другой вариант».")
+REVISION_NO_REPRICE = ("⚠️ Переписываю только текст: цена и срок не меняются. "
+                       "Напиши, что поправить в тексте, или нажми «Отмена».")
+REVISION_EXPIRED = "Время ожидания правок истекло. Нажми «Переписать» ещё раз."
+REVISION_AI_OFF = "ИИ отключён на сервере. Когда его включат, нажми «Переписать» ещё раз."
+DELIVERY_FAILED = ("Новый вариант готов, но показать его не получилось. "
+                   "Нажми «Повторить»: ИИ заново не вызывается.")
+RETRY_INTERRUPTED = "Прошлая попытка прервалась. Правки сохранены, нажми «Повторить»."
+
+LINK_LOAD_FAILED = "Не получилось загрузить проект с Freelancehunt. Попробуй ещё раз через минуту."
+LINK_NOT_FOUND = "Такого проекта на Freelancehunt нет. Проверь ссылку."
+
+NEEDS_YOU_GAP = "✍️ Этот отклик сам отправить не могу: его нужно дописать. Текст и кнопки в сообщении выше."
+NEEDS_YOU_SEND = "⚠️ Отклик не отправился. Причина и кнопка повтора в сообщении выше."
+NEEDS_YOU_PREPARE = "⚠️ Не получилось подготовить отклик на этот проект. Повторить можно кнопкой в сообщении выше."
+
+AUTOPILOT_BLOCKED_ALERT = (
+    "⚠️ <b>Автопилот остановлен</b>\n"
+    "Freelancehunt просит войти заново, отправить отклик не получилось. Пока готовлю черновики.\n\n"
+    "Войди в аккаунт в браузере на сервере и нажми кнопку ниже."
+)
+
+
+def autopilot_limit_alert(limit: int) -> str:
+    return (f"⚡ <b>Лимит на сегодня исчерпан</b>: {limit} из {limit}\n"
+            "До завтра готовлю черновики, отправляешь кнопкой.")
+
+
+# --- The main screen ---
+
+
+def _pause_line(until: float | None, now: float) -> str:
+    if until and until > now:
+        return f"⏸ <b>На паузе</b> · ещё {duration(until - now)}"
+    return "⏸ <b>На паузе</b>, пока не включишь"
+
+
+def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str:
+    """One word for the status line: what the autopilot does right now."""
+    now = time.time() if now is None else now
+    mode = pilot.effective_mode
+    if mode == autopilot.MODE_OFF:
+        return "выключен"
+    if pilot.paused(now):
+        if pilot.pause_until == autopilot.PAUSE_FOREVER:
+            return "на паузе"
+        return f"на паузе, ещё {duration(pilot.pause_until - now)}"
+    if mode == autopilot.MODE_AUTO and pilot.blocked:
+        return "остановлен, нужен вход"
+    return "отправляю сам" if mode == autopilot.MODE_AUTO else "готовлю черновики"
+
+
+def format_main(*, categories: int, muted: int, active: bool, pause_until: float | None = None,
+                pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
+                todo: int | None = None, ai_on: bool = True, now: float | None = None) -> str:
+    """pilot is None for a subscriber: the screen then has no bid lines."""
+    now = time.time() if now is None else now
+    if not active:
+        head = _pause_line(pause_until, now)
+    elif categories:
+        head = f"🟢 <b>Слежу за проектами</b> · {categories_count(categories)}"
+    else:
+        head = "⚪️ <b>Категории не выбраны</b>\nДобавь хотя бы одну, и я начну присылать проекты."
+    lines = [head]
+    if pilot is None:
+        if active and categories:
+            lines.append("\nНовые проекты из твоих категорий приходят в этот чат.")
+        if muted:
+            lines.append(f"🔕 Без уведомлений: {categories_count(muted)}")
+        return "\n".join(lines)
+    lines.append("")
+    lines.append(f"⚡ Автопилот: <b>{autopilot_state(pilot, now)}</b>")
+    if sent_today is not None:
+        lines.append(f"📨 Сегодня отправлено: <b>{sent_today} из {pilot.daily_limit}</b>")
+    if todo is not None:
+        lines.append(f"🎯 Без отклика: <b>{todo}</b>")
+    if muted:
+        lines.append(f"🔕 Без уведомлений: {categories_count(muted)}")
+    warnings = []
+    if not ai_on:
+        warnings.append("⚠️ ИИ отключён на сервере: фильтр и отклики не работают.")
+    elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
+        warnings.append("⚠️ Нужно заново войти в Freelancehunt на сервере. Пока готовлю черновики, но не отправляю.")
+    elif (sent_today is not None and sent_today >= pilot.daily_limit
+          and pilot.effective_mode == autopilot.MODE_AUTO):
+        warnings.append("⚠️ Лимит на сегодня исчерпан. Дальше готовлю черновики.")
+    if warnings:
+        lines += ["", *warnings]
+    return "\n".join(lines)
+
+
+def format_welcome(category_label: str) -> str:
+    return (
+        "Привет. Я слежу за новыми проектами на Freelancehunt и присылаю их сюда.\n\n"
+        f"Сейчас выбрано: <b>{html.escape(_label(category_label))}</b>.\n"
+        "Выбери свои категории. Остальное можно не настраивать."
+    )
+
+
+def _label(value: str) -> str:
+    """Keep summaries within Telegram's UTF-16 text budget."""
+    return _clip_units(value or "пока не выбраны", 1500)
+
+
+# --- Projects ---
+
+
+def format_projects_page(label: str, projects: list[Project], page: int, total_pages: int, total: int,
+                         *, hint: str = "", show_category: bool = False,
+                         sent_ids: set[str] | None = None, first_number: int = 1) -> str:
+    head = f"<b>{html.escape(_label(label))}</b>"
+    counter = f"{total} шт." + (f" · стр. {page + 1} из {total_pages}" if total_pages > 1 else "")
+    lines = [head, f"{hint} · {counter}" if hint else counter]
+    for number, project in enumerate(projects, start=first_number):
+        meta = [f"💰 {html.escape(project.budget)}" if project.budget else "💰 не указан"]
+        if project.relative_time:
+            meta.append(f"🕒 {html.escape(project.relative_time)}")
+        if show_category and project.category_name:
+            meta.append(f"📂 {html.escape(_clip(project.category_name, 30))}")
+        if sent_ids and project.id in sent_ids:
+            meta.append("✅ отклик отправлен")
+        lines.append(
+            f'\n<b>{number}.</b> <a href="{html.escape(project.url, quote=True)}">'
+            f"{html.escape(_clip(project.title, 90))}</a>\n" + " · ".join(meta)
+        )
+    return "\n".join(lines)
 
 
 def format_projects_page_header(category_label: str, page: int, total_pages: int, total: int) -> str:
+    return format_projects_page(category_label, [], page, total_pages, total)
+
+
+def format_empty_list(label: str, *, todo: bool = False) -> str:
+    if todo:
+        return f"<b>{html.escape(label)}</b>\n\nВсё разобрано: подходящих проектов без отклика нет."
+    return (f"<b>{html.escape(_label(label))}</b>\n\n"
+            "Пока пусто. Новые проекты появятся здесь после следующей проверки биржи.")
+
+
+format_empty_history = format_empty_list
+
+CATEGORY_PICKER = "📂 <b>Какую категорию показать?</b>"
+
+
+# --- Categories ---
+
+
+def format_categories(count: int, maximum: int) -> str:
+    if not count:
+        return ("📂 <b>Категории</b>\n"
+                "Пока ни одной. Добавь категорию, и я начну присылать из неё новые проекты.")
     return (
-        f"<b>Последние проекты</b> — {html.escape(_category_label(category_label))}\n"
-        f"Всего: {total} · страница {page + 1}/{max(total_pages, 1)}"
+        f"📂 <b>Категории</b> · {count} из {maximum}\n"
+        "Из них приходят новые проекты. Нажми на категорию, чтобы настроить.\n"
+        "🔔 уведомления включены · 🔕 выключены"
     )
 
 
-def format_empty_history(category_label: str) -> str:
+def format_category(category: Category, *, muted: bool, autopilot_line: str = "", notice: str = "") -> str:
+    lines = [notice, ""] if notice else []
+    lines += [f"📂 <b>{html.escape(category.name)}</b>",
+              f"Уведомления: <b>{'выключены' if muted else 'включены'}</b>"]
+    if autopilot_line:
+        lines.append(f"Автопилот: <b>{autopilot_line}</b>")
+    lines.append(f"Номер на бирже: <code>{category.skill_id}</code>")
+    if muted:
+        lines += ["", "Новые проекты из этой категории не приходят в чат, но видны в «Проектах»."]
+    return "\n".join(lines)
+
+
+def format_category_delete(name: str) -> str:
     return (
-        f"Пока в истории нет проектов из категорий <b>{html.escape(_category_label(category_label))}</b>.\n"
-        "Подожди до следующей проверки — и они появятся здесь."
+        f"🗑 <b>Удалить «{html.escape(name)}»?</b>\n"
+        "Проекты из этой категории перестанут приходить, твоё название для неё тоже удалится. "
+        "Вернуть категорию можно через «Добавить»."
     )
+
+
+def format_category_add(count: int, maximum: int, *, has_known: bool) -> str:
+    body = ("Нажми на категорию, чтобы добавить. Можно несколько подряд." if has_known
+            else "Все известные категории уже добавлены. Другую можно добавить по номеру.")
+    return f"➕ <b>Добавить категорию</b> · сейчас {count} из {maximum}\n{body}"
+
+
+def format_category_by_id(error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        "⌨️ <b>Категория по номеру</b>\n"
+        "У каждой категории Freelancehunt есть номер. Открой её в списке проектов на сайте "
+        "и скопируй ссылку из адресной строки: номер стоит в конце, после «skills[]=».\n\n"
+        "Пришли номер или ссылку целиком. Например: <code>180</code>"
+    )
+
+
+def format_category_rename(name: str, error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        "✏️ <b>Название категории</b>\n"
+        f"Сейчас: <b>{html.escape(name)}</b>\n\n"
+        "Пришли новое название, до 80 знаков. Его видишь только ты."
+    )
+
+
+# --- Autopilot ---
+
+MODE_NAMES = {autopilot.MODE_AUTO: "Авто", autopilot.MODE_DRAFT: "Черновики", autopilot.MODE_OFF: "Выключен"}
+MAYBE_NAMES = {autopilot.MAYBE_NOTIFY: "только уведомляю", autopilot.MAYBE_DRAFT: "готовлю черновик",
+               autopilot.MAYBE_SKIP: "не присылаю"}
+
+
+def budget_name(pilot: autopilot.Autopilot) -> str:
+    if not pilot.min_budget:
+        return "любой"
+    return f"от {pilot.min_budget:,} ₴".replace(",", " ") + ("" if pilot.bid_without_budget else ", без бюджета не беру")
+
+
+def autopilot_categories_name(pilot: autopilot.Autopilot, skill_ids: list[int]) -> str:
+    on = sum(1 for skill_id in skill_ids if skill_id not in pilot.off_skill_ids)
+    return "все" if on == len(skill_ids) else f"{on} из {len(skill_ids)}"
+
+
+def format_autopilot(pilot: autopilot.Autopilot, skill_ids: list[int], *, sent_today: int | None,
+                     signed_in: bool | None, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    lines = [
+        "⚡ <b>Автопилот</b>",
+        "Готовлю и отправляю отклики на подходящие проекты сам. Текст и цену считает ИИ по твоему профилю.",
+    ]
+    if pilot.effective_mode != autopilot.MODE_OFF and pilot.paused(now):
+        left = "" if pilot.pause_until == autopilot.PAUSE_FOREVER else f", ещё {duration(pilot.pause_until - now)}"
+        lines += ["", f"⏸ На паузе{left}. Проекты приходят, отклики не готовлю."]
+    lines += ["", f"Режим: <b>{MODE_NAMES[pilot.effective_mode]}</b>"]
+    if sent_today is not None:
+        lines.append(f"Сегодня отправлено: <b>{sent_today} из {pilot.daily_limit}</b>")
+    lines += [
+        f"Категории: <b>{autopilot_categories_name(pilot, skill_ids)}</b>",
+        f"Под вопросом: <b>{MAYBE_NAMES[pilot.maybe]}</b>",
+        f"Бюджет: <b>{budget_name(pilot)}</b>",
+    ]
+    if signed_in is not None:
+        state = "нужен повторный вход" if pilot.blocked or not signed_in else "в порядке"
+        lines.append(f"Вход в Freelancehunt: <b>{state}</b>")
+    else:
+        lines += ["", "Режим «Авто» недоступен: на сервере не включена отправка откликов."]
+    return "\n".join(lines)
+
+
+def format_autopilot_confirm(pilot: autopilot.Autopilot, skill_ids: list[int]) -> str:
+    return (
+        "⚡ <b>Включить режим «Авто»?</b>\n"
+        "Я буду сам отправлять отклики от твоего имени на проекты, которые посчитал подходящими.\n\n"
+        f"Лимит: до {pilot.daily_limit} в день\n"
+        f"Категории: {autopilot_categories_name(pilot, skill_ids)}\n"
+        f"Бюджет: {budget_name(pilot)}\n\n"
+        "Каждый отправленный отклик покажу в чате."
+    )
+
+
+def format_autopilot_limit(pilot: autopilot.Autopilot, sent_today: int | None) -> str:
+    today = f"\n\nСегодня: {sent_today} из {pilot.daily_limit}. Счётчик обнуляется в полночь." if sent_today is not None else ""
+    return (
+        "🎚 <b>Дневной лимит</b>\n"
+        "Сколько откликов в день бот может отправить на биржу: и сам, и по твоей кнопке. "
+        "Когда лимит исчерпан, до конца дня готовлю только черновики." + today
+    )
+
+
+AUTOPILOT_CATEGORIES = (
+    "📂 <b>Категории автопилота</b>\n"
+    "В отмеченных категориях автопилот работает. Из остальных проекты приходят обычным уведомлением."
+)
+AUTOPILOT_MAYBE = (
+    "🤔 <b>Проекты под вопросом</b>\n"
+    "Это проекты, в которых ИИ не уверен: тема близкая, но есть сомнение. Причину пишу в уведомлении. "
+    "Сам на такие проекты не откликаюсь."
+)
+AUTOPILOT_BUDGET = (
+    "💰 <b>Минимальный бюджет</b>\n"
+    "На проекты дешевле автопилот не откликается: они приходят обычным уведомлением. "
+    "На цену в твоём отклике это не влияет."
+)
+AUTOPILOT_PAUSE = (
+    "⏸ <b>Пауза автопилота</b>\n"
+    "Проекты продолжат приходить, но отклики я готовить и отправлять не буду. Режим и настройки сохранятся."
+)
+
+# --- Bids section ---
+
+
+def format_bids(*, sent_today: int | None, limit: int, todo: int | None) -> str:
+    lines = ["✍️ <b>Отклики</b>", ""]
+    if sent_today is not None:
+        lines.append(f"Сегодня отправлено: <b>{sent_today} из {limit}</b>")
+    if todo is not None:
+        lines.append(f"Без отклика: <b>{todo}</b> "
+                     + plural(todo, "подходящий проект", "подходящих проекта", "подходящих проектов"))
+    lines += ["", "Можно прислать сюда ссылку на любой проект Freelancehunt: подготовлю отклик."]
+    return "\n".join(lines)
+
+
+def format_report(title: str, report: str) -> str:
+    return f"{title}\n\n{html.escape(_clip_units(report, 3500))}"
+
+
+STATS_TITLE = "📊 <b>Статистика откликов</b>"
+COSTS_TITLE = "💳 <b>Расходы на ИИ</b>"
+
+# --- Profile and bid style ---
+
+
+def format_profile(profile: dict, *, owner: bool = False, rules: int | None = None,
+                   examples: int | None = None, cases: int | None = None, notice: str = "") -> str:
+    name = html.escape(profile.get("name") or "") or "не указано"
+    url = html.escape(profile.get("portfolio_url") or "") or "не указано"
+    head = [notice, ""] if notice else []
+    if not owner:
+        return "\n".join([*head, "👤 <b>Профиль</b>", "", f"Имя: <b>{name}</b>", f"Портфолио: {url}"])
+    lines = [*head, "👤 <b>Профиль и стиль откликов</b>", "Всё здесь влияет только на твои отклики.", "",
+             f"Имя: <b>{name}</b>", f"Портфолио: {url}"]
+    if rules is not None:
+        lines.append(f"Правила откликов: {f'заданы, {rules} зн.' if rules else 'не заданы'}")
+    if examples is not None:
+        lines.append(f"Примеры откликов: {examples} шт.")
+    if cases is not None:
+        lines.append(f"Кейсы: {cases} шт.")
+    return "\n".join(lines)
+
+
+def format_profile_name(current: str, error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        "✏️ <b>Имя</b>\n"
+        "Так ИИ подписывает твои отклики.\n"
+        f"Сейчас: <b>{html.escape(current) or 'не указано'}</b>\n\n"
+        "Пришли имя одним сообщением, до 80 знаков."
+    )
+
+
+def format_profile_url(current: str, error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        "🔗 <b>Портфолио</b>\n"
+        "Ссылка, которую ИИ вставляет в отклики.\n"
+        f"Сейчас: {html.escape(current) or 'не указано'}\n\n"
+        "Пришли ссылку, которая начинается с https://"
+    )
+
+
+def format_rules(rules: str, notice: str = "") -> str:
+    body = html.escape(_clip_units(rules, 3000)) or "Правила пока не заданы."
+    return (notice + "\n\n" if notice else "") + (
+        "📝 <b>Правила откликов</b>\n"
+        "Твоя инструкция для ИИ: опыт, тон, язык, чего не писать. Применяется к каждому новому отклику.\n\n"
+        f"<blockquote expandable>{body}</blockquote>"
+    )
+
+
+def format_rules_edit(error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        "📝 <b>Новые правила откликов</b>\n"
+        "Пришли текст одним сообщением, до 3500 знаков. Он заменит текущий целиком.\n"
+        "Имя и портфолио писать не нужно: они берутся из профиля."
+    )
+
+
+def format_examples(count: int | None, notice: str = "") -> str:
+    now = f" Сейчас примеров: <b>{count}</b>." if count is not None else ""
+    return (notice + "\n\n" if notice else "") + (
+        "📑 <b>Примеры откликов</b>\n"
+        f"Образцы, на стиль которых ИИ равняется: длина, структура, обороты.{now}\n\n"
+        "Чтобы изменить, скачай файл, поправь и загрузи обратно."
+    )
+
+
+def format_cases(count: int | None, notice: str = "") -> str:
+    now = f" Сейчас кейсов: <b>{count}</b>." if count is not None else ""
+    return (notice + "\n\n" if notice else "") + (
+        "🗂 <b>Мои кейсы</b>\n"
+        f"Факты о твоих проектах: что делал, цифры, гарантия, бонус. ИИ берёт их в отклик "
+        f"и ничего не придумывает сверх.{now}\n\n"
+        "Чтобы изменить, скачай файл, поправь и загрузи обратно."
+    )
+
+
+def format_upload(what: str, error: str = "") -> str:
+    return (error + "\n\n" if error else "") + (
+        f"📤 <b>Загрузка: {what}</b>\n"
+        "Пришли файл одним сообщением. Он заменит текущий целиком."
+    )
+
+
+EXAMPLES_FILE_CAPTION = "Примеры откликов. Поправь и загрузи через «Загрузить новый»."
+CASES_FILE_CAPTION = "Мои кейсы. Поправь и загрузи через «Загрузить новый»."
+
+# --- Pause ---
+
+PAUSE_SCREEN = (
+    "⏸ <b>Пауза</b>\n"
+    "Пока пауза, новые проекты не приходят и отклики не отправляются. Настройки сохраняются. "
+    "После паузы пришлю свежие проекты, которые вышли за это время.\n\n"
+    "На сколько остановить?"
+)
+STOPPED = "⏸ Поставил на паузу. Проекты не приходят, настройки сохранены."

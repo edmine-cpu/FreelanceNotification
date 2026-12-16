@@ -7,6 +7,7 @@ Only one browser runs at a time, because Chromium locks its profile.
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -101,24 +102,51 @@ class BrowserBidder:
         self._daily_limit = daily_limit
         self._display = display
         self._lock = asyncio.Lock()
-        self._sent: dict[str, int] = {}
+        # Today's count of sent bids; kept next to the profile so a restart
+        # does not reset the daily limit.
+        self._counter = self._profile.parent / f"{self._profile.name}.sent.json"
+        self._sent: dict[str, int] = self._load_sent()
 
     def signed_in(self) -> bool:
         return (self._profile / "Default" / "Cookies").exists()
 
-    async def submit(self, order: BidOrder, *, dry_run_screenshot: Path | None = None) -> None:
+    @property
+    def daily_limit(self) -> int:
+        return self._daily_limit
+
+    def sent_today(self) -> int:
+        return self._sent.get(time.strftime("%Y-%m-%d"), 0)
+
+    def _load_sent(self) -> dict[str, int]:
+        try:
+            data = json.loads(self._counter.read_text(encoding="utf-8"))
+            return {str(day): int(count) for day, count in data.items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def _save_sent(self) -> None:
+        try:
+            self._counter.write_text(json.dumps(self._sent), encoding="utf-8")
+        except OSError:
+            log.warning("could not save the daily bid counter to %s", self._counter)
+
+    async def submit(self, order: BidOrder, *, dry_run_screenshot: Path | None = None,
+                     daily_limit: int | None = None) -> None:
         """Fill in and send the bid form. With dry_run_screenshot the form is
-        filled and photographed, but not sent."""
+        filled and photographed, but not sent. daily_limit overrides the
+        default cap for this call (the owner's own setting from the bot)."""
+        limit = self._daily_limit if daily_limit is None else daily_limit
         async with self._lock:
             day = time.strftime("%Y-%m-%d")
-            if dry_run_screenshot is None and self._sent.get(day, 0) >= self._daily_limit:
-                raise BidSubmitError("limit", f"Достигнут дневной лимит автооткликов ({self._daily_limit}).")
+            if dry_run_screenshot is None and self._sent.get(day, 0) >= limit:
+                raise BidSubmitError("limit", f"Достигнут дневной лимит автооткликов ({limit}).")
             if not self.signed_in():
                 raise BidSubmitError("session", "Браузер ещё не вошёл в Freelancehunt.")
             async with self._virtual_display() as display:
                 await self._run(order, display, dry_run_screenshot)
             if dry_run_screenshot is None:
                 self._sent = {day: self._sent.get(day, 0) + 1}
+                self._save_sent()
 
     @contextlib.asynccontextmanager
     async def _virtual_display(self) -> AsyncIterator[str]:

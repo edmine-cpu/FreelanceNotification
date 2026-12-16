@@ -1,6 +1,6 @@
 import asyncio
-import html
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -9,12 +9,14 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 
 from app.ai import BidGenerationError, BidGenerator, OrderScreener
 from app.ai.policy import ai_allowed
+from app import autopilot
 from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid
 from app.config import Settings, build_category, parse_skill_ids
 from app.projects import Project
 from app.source import FreelancehuntSource
 from app.storage import StateStore
-from app.telegram import formatting, keyboards
+from app.telegram import formatting, keyboards, views
+from app.telegram.handlers.common import PLACING, render
 
 log = logging.getLogger(__name__)
 
@@ -242,25 +244,48 @@ class NotifierLoop:
         if self._screener is None:
             return True
         result = await self._screener.screen(project)
+        tier = getattr(result, "tier", "")
         if not result.allowed:
             log.info(
                 "primary check skipped project %s (stack=%s, reason=%s): %s",
                 project.id, result.stack or "?", getattr(result, "reason", "") or "?", project.title,
             )
-        elif getattr(result, "tier", "") == "maybe":
+        elif tier == "maybe":
+            if (await self._autopilot()).maybe == autopilot.MAYBE_SKIP:
+                # The owner asked not to be shown projects the filter is unsure about.
+                log.info("project %s is a maybe and the owner skips those: %s", project.id, project.title)
+                return False
             self._screen_notes[project.id] = getattr(result, "reason", "")
-        self._screen_tiers[project.id] = getattr(result, "tier", "")
+        self._screen_tiers[project.id] = tier
         return result.allowed
 
+    async def _autopilot(self) -> autopilot.Autopilot:
+        """The owner's current autopilot settings, read for every project so a
+        change made in the bot applies to the next notification."""
+        return await autopilot.load(self._store, self._settings, self._bidder)
+
     async def _send_project(self, project: Project) -> bool:
-        text = formatting.format_project_notification(
-            project, maybe_note=self._screen_notes.pop(project.id, None),
-            bid_placed=False if self._ai_allowed else None)
+        tier = self._screen_tiers.pop(project.id, "")
+        note = self._screen_notes.pop(project.id, None)
+        action, pilot, generator = autopilot.ACT_NONE, None, None
+        if self._ai_allowed and tier in ("core", "maybe"):
+            pilot = await self._autopilot()
+            action = pilot.decide(project, tier, rates=getattr(self._settings, "fallback_rates", None))
+            if action:
+                generator = self._bid_generator
+                if generator is None and self._bid_generator_factory is not None:
+                    generator = self._bid_generator_factory()
+                if generator is None:
+                    action = autopilot.ACT_NONE
+        text, markup = views.notification_view(
+            project, owner=self._ai_allowed, tier=tier, maybe_note=note, action=action,
+            can_submit=self._bidder is not None)
         try:
             message = await self._bot.send_message(
                 chat_id=self._settings.telegram_chat_id,
                 text=text,
-                reply_markup=keyboards.notification_keyboard(project.id, ai_enabled=self._ai_allowed),
+                reply_markup=markup,
+                disable_web_page_preview=True,
             )
         except TelegramForbiddenError:
             await self._store.set_active(False)
@@ -270,70 +295,102 @@ class NotifierLoop:
             log.exception("failed to send project %s", project.id)
             return False
         log.info("sent project %s: %s", project.id, project.title)
-        if (self._screen_tiers.pop(project.id, "") == "core"
-                and (getattr(self._settings, "ai_auto_bid", False) or self._bidder is not None)):
-            generator = self._bid_generator
-            if generator is None and self._bid_generator_factory is not None:
-                generator = self._bid_generator_factory()
-            if generator is not None:
-                task = asyncio.create_task(
-                    self._auto_bid(generator, project, getattr(message, "message_id", None), text))
-                _BACKGROUND.add(task)
-                task.add_done_callback(_BACKGROUND.discard)
+        if action:
+            task = asyncio.create_task(
+                self._auto_bid(generator, project, getattr(message, "message_id", None), pilot, action))
+            _BACKGROUND.add(task)
+            task.add_done_callback(_BACKGROUND.discard)
         return True
 
-    async def _auto_bid(self, generator: BidGenerator, project: Project, reply_to: int | None,
-                        notification: str = "") -> None:
-        """Generate the bid for a matching order and reply to its notification.
-        With a signed-in browser a complete bid is also placed on Freelancehunt;
-        otherwise it waits to be copied by hand."""
+    async def _show(self, message_id: int | None, view) -> None:
+        """Redraw the project's notification with its new state."""
+        await render(self._bot, self._settings.telegram_chat_id, message_id, view, reply_to=message_id)
+
+    async def _auto_bid(self, generator: BidGenerator, project: Project, message_id: int | None,
+                        pilot: autopilot.Autopilot | None = None, action: str = autopilot.ACT_AUTO) -> None:
+        """Prepare the bid for a matching order inside its notification. In the
+        "auto" mode a complete bid is also placed on Freelancehunt; otherwise it
+        waits to be sent with the button or finished by hand."""
+        can_submit = self._bidder is not None
         try:
             result = await generator.generate_bid(project, operation_id=f"auto:{project.id}")
-            note = ""
-            if self._bidder is not None:
-                gap = bid_gap(result)
-                if gap:
-                    note = f"⚠️ Автоотклик не отправлен: {gap}."
-                else:
-                    try:
-                        await self._bidder.submit(order_from_bid(project.url, result))
-                    except BidSubmitError as exc:
-                        note = f"⚠️ Автоотклик не отправлен: {exc}"
-                        if exc.reason == "session":
-                            note += " Войдите в Freelancehunt заново через экран браузера на VPS."
-                    else:
-                        generator.store.mark_bid_sent(self._user_id, project.id)
-                        await self._mark_notification_placed(reply_to, notification)
-                        await self._bot.send_message(
-                            chat_id=self._settings.telegram_chat_id,
-                            text="✅ <b>Отклик сделан</b>\n\n" + formatting.format_bid(result["rendered"]),
-                            parse_mode="HTML",
-                            reply_to_message_id=reply_to,
-                            reply_markup=keyboards.hide_keyboard(),
-                        )
-                        return
-            await self._bot.send_message(
-                chat_id=self._settings.telegram_chat_id,
-                text=(html.escape(note) + "\n\n" if note else "") + formatting.format_bid(result["rendered"]),
-                parse_mode="HTML",
-                reply_to_message_id=reply_to,
-                reply_markup=keyboards.regen_bid_keyboard(
-                    project.id, result["version"], needs_case=result.get("needs_case", False),
-                    can_place=not bid_gap(result)),
-            )
         except BidGenerationError as exc:
             log.warning("auto bid skipped for project %s: %s", project.id, exc)
+            await self._show(message_id, views.prepare_failed_view(project, str(exc)))
+            await self._needs_you(message_id, action, formatting.NEEDS_YOU_PREPARE)
+            return
         except Exception:
             log.exception("auto bid failed for project %s", project.id)
-
-    async def _mark_notification_placed(self, message_id: int | None, text: str) -> None:
-        """Show the placed bid on the project's notification and drop its Generate button."""
-        if message_id is None or formatting.BID_NOT_PLACED not in text:
+            await self._show(message_id, views.prepare_failed_view(project, "внутренняя ошибка, попробуй ещё раз."))
+            await self._needs_you(message_id, action, formatting.NEEDS_YOU_PREPARE)
             return
         try:
-            await self._bot.edit_message_text(
-                chat_id=self._settings.telegram_chat_id, message_id=message_id,
-                text=text.replace(formatting.BID_NOT_PLACED, formatting.BID_PLACED),
-                reply_markup=keyboards.notification_keyboard(project_id="", ai_enabled=False))
+            note = ""
+            key = (self._user_id, project.id)
+            if action == autopilot.ACT_AUTO and can_submit and not bid_gap(result) and key not in PLACING:
+                PLACING.add(key)
+                try:
+                    await self._bidder.submit(order_from_bid(project.url, result),
+                                              daily_limit=pilot.daily_limit if pilot else None)
+                except BidSubmitError as exc:
+                    if exc.reason == "session":
+                        note = "Не отправил: нужен вход в Freelancehunt."
+                        await self._stop_autopilot()
+                    elif exc.reason == "limit":
+                        note = "Не отправил: лимит на сегодня исчерпан."
+                        await self._limit_reached(pilot)
+                    else:
+                        await self._show(message_id, views.send_failed_view(
+                            project, result, formatting.submit_error(exc)))
+                        await self._needs_you(message_id, action, formatting.NEEDS_YOU_SEND)
+                        return
+                else:
+                    generator.store.mark_bid_sent(self._user_id, project.id)
+                    await self._show(message_id, views.sent_view(
+                        project, result, getattr(self._settings, "ai_cost_timezone", None), auto=True))
+                    return
+                finally:
+                    PLACING.discard(key)
+            elif action == autopilot.ACT_DRAFT and pilot is not None and pilot.blocked \
+                    and pilot.effective_mode == autopilot.MODE_AUTO:
+                note = "Не отправил: нужен вход в Freelancehunt."
+            await self._show(message_id, views.draft_view(project, result, can_submit=can_submit, note=note))
+            if not note and bid_gap(result):
+                await self._needs_you(message_id, action, formatting.NEEDS_YOU_GAP)
         except Exception:
-            log.warning("could not mark notification %s as placed", message_id)
+            log.exception("auto bid delivery failed for project %s", project.id)
+
+    async def _needs_you(self, message_id: int | None, action: str, text: str) -> None:
+        """In the "auto" mode the owner does not watch every project, and an
+        edited message makes no sound: say separately that this one is theirs."""
+        if action != autopilot.ACT_AUTO:
+            return
+        try:
+            await self._bot.send_message(
+                chat_id=self._settings.telegram_chat_id, text=text, reply_to_message_id=message_id,
+                reply_markup=keyboards.hide_keyboard())
+        except Exception:
+            log.warning("could not tell the owner about project message %s", message_id)
+
+    async def _stop_autopilot(self) -> None:
+        """Freelancehunt asked to sign in again: stop sending and say so once,
+        instead of failing on every following project."""
+        prefs = await self._store.prefs()
+        if prefs.get("autopilot_blocked"):
+            return
+        await self._store.update_prefs(autopilot_blocked="session")
+        await self._bot.send_message(
+            chat_id=self._settings.telegram_chat_id, text=formatting.AUTOPILOT_BLOCKED_ALERT,
+            reply_markup=keyboards.autopilot_blocked_keyboard())
+
+    async def _limit_reached(self, pilot: autopilot.Autopilot | None) -> None:
+        """Tell the owner once a day that the daily limit is used up."""
+        today = time.strftime("%Y-%m-%d")
+        prefs = await self._store.prefs()
+        if prefs.get("limit_alert_day") == today:
+            return
+        await self._store.update_prefs(limit_alert_day=today)
+        await self._bot.send_message(
+            chat_id=self._settings.telegram_chat_id,
+            text=formatting.autopilot_limit_alert(pilot.daily_limit if pilot else 0),
+            reply_markup=keyboards.autopilot_limit_alert_keyboard())

@@ -1,8 +1,9 @@
-"""Owner-only manual bids. Pending corrections and operation IDs survive restart."""
+"""Owner-only bids. A project lives in one message that goes through every
+state: new, being prepared, draft, sent. Pending corrections and operation IDs
+survive restart."""
 import asyncio
-import html
-import logging
 import json
+import logging
 import re
 import time
 
@@ -14,8 +15,9 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from app import autopilot
 from app.ai import BidGenerator, BidGenerationError
-from app.ai.policy import ACCESS_DENIED, ai_allowed
+from app.ai.policy import ai_allowed
 from app.ai.store import AIStore
 from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid
 from app.config import Settings
@@ -23,9 +25,10 @@ from app.llm import QuotaExceededError
 from app.source import FreelancehuntSource
 from app.storage import StateStore
 from app.projects import Project
-from .. import formatting, keyboards
-from ..views import projects_page_view
+from .. import formatting, keyboards, views
 from ..bid_status import FULL_NOTICE, bid_placed
+from . import common
+from .common import OWNER_ONLY, PLACING, render
 
 router = Router(name="ai_actions")
 log = logging.getLogger(__name__)
@@ -35,9 +38,18 @@ _CHANGE = r"(?:пересч[иі]т|переоцен|зменш|збільш|и�
 _PRICE = r"\b(?:цен[ауые]|ценник\w*|стоимост\w*|бюджет\w*|час(?:а|ов|ы)?|срок\w*|цін[ауиі]|вартіст\w*|годин\w*|термін\w*|price|cost|hours?|deadline)\b"
 _REPRICE = re.compile(rf"(?is){_CHANGE}.{{0,60}}{_PRICE}|{_PRICE}.{{0,60}}{_CHANGE}|(?:дешевле|дороже|cheaper|more expensive)|{_CHANGE}.{{0,40}}(?:\d+\s*(?:USD|UAH|грн|доллар|долар|\$)|\$\s*\d+)")
 _PROJECT_LINK = re.compile(r"freelancehunt\.[a-z]+/(?:[a-z]{2}/)?project/(?:[^\s/]+/)?(\d+)\.html", re.I)
-# Projects whose bid is being posted now: a second click must not post it twice.
-_PLACING: set[tuple[int, str]] = set()
 _KEEP_PRICE = re.compile(rf"(?i)(?:не\s+(?:меняй|изменяй|пересчитывай|змінюй)\s+{_PRICE}|{_PRICE}\s+не\s+(?:меняй|изменяй|пересчитывай|змінюй))")
+# Kept for callers that used the old name of the shared guard.
+_PLACING = PLACING
+# revision id -> the "what to fix?" message, removed once the revision is over.
+_PROMPTS: dict[str, int] = {}
+
+_AI_OFF = "ИИ отключён на сервере: проверь ключ доступа в настройках сервера."
+_NO_BROWSER = "Отправка откликов на сервере не включена. Скопируй текст и отправь на бирже."
+_NOT_FOUND = "Проекта уже нет в истории. Пришли ссылку на него, и я открою."
+_STALE = "Этот вариант устарел. Нажми «Черновик» у проекта ещё раз."
+_ALREADY = "На этот проект ты уже откликнулся."
+_BUSY = "Уже отправляю, подожди немного."
 
 
 def _identity(event):
@@ -49,10 +61,10 @@ def _identity(event):
 
 async def _guard(callback, bid_generator=None, *, need_generator=True):
     if not _identity(callback):
-        await callback.answer(ACCESS_DENIED, show_alert=True)
+        await callback.answer(OWNER_ONLY, show_alert=True)
         return False
     if need_generator and bid_generator is None:
-        await callback.answer("AI выключен: проверьте ANTHROPIC_API_KEY и AI_ENABLED на сервере.", show_alert=True)
+        await callback.answer(_AI_OFF, show_alert=True)
         return False
     return True
 
@@ -64,10 +76,28 @@ async def _find_project(store, settings, project_id):
     return await store.find_project(project_id, manual=True)
 
 
+def _draft(project: Project | None, project_id: str, result: dict, bidder, **kwargs) -> views.View:
+    """The draft's view; without the project (it left the history) only the bid is shown."""
+    if project is not None:
+        return views.draft_view(project, result, can_submit=bidder is not None, **kwargs)
+    return (formatting.format_bid(result["rendered"]),
+            keyboards.draft_keyboard(project_id, result["version"], can_place=False,
+                                     retry_operation=kwargs.get("retry_operation", "")))
+
+
+async def _drop_prompt(bot, user_id: int, revision_id: str) -> None:
+    message_id = _PROMPTS.pop(revision_id, None)
+    if message_id is not None:
+        try:
+            await bot.delete_message(chat_id=user_id, message_id=message_id)
+        except TelegramAPIError:
+            pass
+
+
 @router.message(F.text.func(_PROJECT_LINK.search))
 async def project_link(message: Message, store: StateStore, source: FreelancehuntSource,
-                       ai_store: AIStore, state: FSMContext):
-    """A project link from the owner: no screening, straight to the Generate button."""
+                       ai_store: AIStore, state: FSMContext, bidder: BrowserBidder | None = None):
+    """A project link from the owner: no screening, straight to the bid buttons."""
     if not _identity(message) or ai_store.waiting_revision(message.from_user.id):
         raise SkipHandler
     await state.clear()
@@ -78,41 +108,83 @@ async def project_link(message: Message, store: StateStore, source: Freelancehun
         log.exception("failed to fetch linked project %s", project_id)
         project = False
     if not project:
-        await message.answer("Не удалось загрузить проект с Freelancehunt." if project is False
-                             else "Проект не найден на Freelancehunt.")
+        await message.answer(formatting.LINK_LOAD_FAILED if project is False else formatting.LINK_NOT_FOUND,
+                             reply_markup=keyboards.hide_keyboard())
         return
     if project.bids_full:
-        await message.answer(FULL_NOTICE, parse_mode=None)
+        await message.answer(FULL_NOTICE, parse_mode=None, reply_markup=keyboards.hide_keyboard())
         return
     await store.add_manual_project(project)
     placed = await bid_placed(ai_store, source, message.from_user.id, project)
-    await message.answer(formatting.format_project_notification(project, bid_placed=placed),
-                         reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True, bid_placed=placed))
+    text, markup = views.linked_project_view(project, placed=placed, can_submit=bidder is not None)
+    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _target(callback: CallbackQuery, project: Project, origin: str | None, status: str) -> int | None:
+    """The message the bid will live in, already showing "preparing". From a
+    card inside the panel the project moves to its own message; a notification
+    or a linked project is redrawn in place."""
+    view = views.busy_view(project, status)
+    if origin is None:
+        await common.edit(callback, *view)
+        return callback.message.message_id
+    try:
+        sent = await callback.message.answer(view[0], reply_markup=view[1], disable_web_page_preview=True)
+    except TelegramAPIError:
+        log.exception("could not open a message for project %s", project.id)
+        return callback.message.message_id
+    await common.edit(callback, *views.project_card_view(project, origin, owner=True,
+                                                         status=formatting.STATUS_BELOW))
+    return sent.message_id
+
+
+def _split(data: str) -> tuple[str, str | None]:
+    """`gen:<id>` from a project's own message, `cgen:<id>:<source>` from a card."""
+    _, _, body = data.partition(":")
+    project_id, _, origin = body.partition(":")
+    return project_id, (origin or keyboards.source_all(0)) if data.startswith("c") else None
+
+
+async def _submit(bot, bidder, store: StateStore, settings: Settings, ai_store: AIStore, user_id: int,
+                  target: int | None, project: Project, result: dict) -> None:
+    """Post a complete bid through the browser and show the outcome in the message."""
+    pilot = await autopilot.load(store, settings, bidder)
+    try:
+        await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
+    except BidSubmitError as exc:
+        await render(bot, user_id, target, views.send_failed_view(project, result, formatting.submit_error(exc)))
+        return
+    ai_store.mark_bid_sent(user_id, project.id)
+    common.bid_sent_now(user_id)
+    if pilot.blocked:
+        # A bid went through, so the sign-in works again.
+        await store.update_prefs(autopilot_blocked=None)
+    await render(bot, user_id, target, views.sent_view(project, result, settings.ai_cost_timezone))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_GEN_PREFIX))
+@router.callback_query(F.data.startswith(keyboards.CALLBACK_CARD_GEN_PREFIX))
 async def handle_generate(callback: CallbackQuery, settings: Settings, store: StateStore,
-                          bid_generator: BidGenerator | None, ai_store: AIStore, state: FSMContext):
+                          bid_generator: BidGenerator | None, ai_store: AIStore, state: FSMContext,
+                          bidder: BrowserBidder | None = None):
     if not await _guard(callback, bid_generator):
         return
     await state.clear()
-    project_id = callback.data[len(keyboards.CALLBACK_GEN_PREFIX):]
+    project_id, origin = _split(callback.data)
     project = await _find_project(store, settings, project_id)
     if project is None:
-        await callback.answer("Проект не найден в истории", show_alert=True)
+        await callback.answer(_NOT_FOUND, show_alert=True)
         return
-    await callback.answer("Генерирую…")
+    await callback.answer("Готовлю отклик…")
+    user_id = callback.from_user.id
+    target = await _target(callback, project, origin, formatting.STATUS_PREPARING)
     try:
-        result = await bid_generator.generate_bid(project, operation_id=f"tg:{callback.from_user.id}:{callback.id}")
+        result = await bid_generator.generate_bid(project, operation_id=f"tg:{user_id}:{callback.id}")
     except (BidGenerationError, QuotaExceededError) as exc:
-        await callback.message.answer(str(exc), parse_mode=None)
+        await render(callback.bot, user_id, target, views.prepare_failed_view(project, str(exc)))
         return
-    try:
-        await callback.message.reply(formatting.format_bid(result["rendered"]), parse_mode="HTML",
-                                     reply_markup=bid_keyboard(project.id, result))
-    except TelegramAPIError:
-        log.warning("could not send cached bid for project %s", project.id)
-        # The persisted result will be returned by the next Generate click.
+    # The result is saved: if this message fails, the next press shows it without the AI.
+    await render(callback.bot, user_id, target, _draft(project, project.id, result, bidder))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_REGEN_PREFIX))
@@ -125,15 +197,17 @@ async def handle_regen(callback: CallbackQuery, settings: Settings, store: State
     previous = ai_store.bid(callback.from_user.id, project_id, version)
     project = await _find_project(store, settings, project_id)
     if not previous or project is None:
-        await callback.answer("Старая ставка. Сначала нажмите «Сгенерировать ставку» у проекта.", show_alert=True)
+        await callback.answer(_STALE, show_alert=True)
         return
     revision = ai_store.begin_revision(callback.from_user.id, callback.id, project_id, previous,
                                        callback.message.message_id)
     if revision["status"] != "waiting" or revision["expires"] <= time.time():
-        await callback.answer("Эта операция уже завершена или устарела.")
+        await callback.answer("Эта кнопка уже не работает. Нажми «Переписать» ещё раз.")
         return
     await callback.answer()
-    await callback.message.answer("Напишите корректировки для AI", reply_markup=keyboards.revision_keyboard(revision["id"]))
+    prompt = await callback.message.reply(formatting.REVISION_PROMPT,
+                                          reply_markup=keyboards.revision_keyboard(revision["id"]))
+    _PROMPTS[revision["id"]] = prompt.message_id
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_CANCEL_AI_PREFIX))
@@ -142,87 +216,140 @@ async def cancel_revision(callback: CallbackQuery, ai_store: AIStore):
         return
     operation_id = callback.data[len(keyboards.CALLBACK_CANCEL_AI_PREFIX):]
     ai_store.cancel_revision(callback.from_user.id, operation_id)
-    await callback.answer("Отменено")
+    _PROMPTS.pop(operation_id, None)
+    await common.delete(callback.message)
+    await callback.answer("Отменил")
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_SKIP_PREFIX))
 async def skip_revision(callback: CallbackQuery, settings: Settings, store: StateStore,
-                        bid_generator: BidGenerator | None, ai_store: AIStore):
+                        bid_generator: BidGenerator | None, ai_store: AIStore,
+                        bidder: BrowserBidder | None = None):
     if not await _guard(callback, bid_generator):
         return
     operation_id = callback.data[len(keyboards.CALLBACK_SKIP_PREFIX):]
     previous = ai_store.revision(callback.from_user.id, operation_id)
     if previous and previous["status"] in {"failed", "delivery_failed"}:
         await callback.answer()
-        await callback.message.answer(
-            "Предыдущая операция прервалась. Корректировки сохранены; повтор запускается только по кнопке.",
-            reply_markup=keyboards.retry_ai_keyboard(operation_id))
+        await callback.message.answer(formatting.RETRY_INTERRUPTED,
+                                      reply_markup=keyboards.retry_ai_keyboard(operation_id))
         return
     revision = ai_store.consume_revision(callback.from_user.id, operation_id, "")
     if not revision:
-        await callback.answer("Эта кнопка устарела или операция уже выполняется.")
+        await callback.answer("Эта кнопка уже не работает. Нажми «Переписать» ещё раз.")
         return
-    await callback.answer("Генерирую новый вариант…")
-    await _run_revision(callback.message, settings, store, bid_generator, ai_store, revision)
+    await callback.answer("Пишу другой вариант…")
+    _PROMPTS.pop(operation_id, None)
+    await common.delete(callback.message)
+    await _run_revision(callback.bot, settings, store, bid_generator, ai_store, revision, bidder)
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_RETRY_AI_PREFIX))
 async def retry_revision(callback: CallbackQuery, settings: Settings, store: StateStore,
-                         bid_generator: BidGenerator | None, ai_store: AIStore):
+                         bid_generator: BidGenerator | None, ai_store: AIStore,
+                         bidder: BrowserBidder | None = None):
     if not await _guard(callback, bid_generator):
         return
     previous = ai_store.revision(callback.from_user.id, callback.data[len(keyboards.CALLBACK_RETRY_AI_PREFIX):])
     if not previous or previous["status"] not in {"failed", "delivery_failed"}:
-        await callback.answer("Повтор недоступен; откройте ставку заново.")
+        await callback.answer("Повторить не получится. Нажми «Черновик» у проекта.")
         return
     await callback.answer("Повторяю…")
     if previous["result"]:
-        await _deliver(callback.message, ai_store, previous, json.loads(previous["result"]))
+        project = await _find_project(store, settings, previous["project_id"])
+        await _deliver(callback.bot, ai_store, previous, json.loads(previous["result"]), project, bidder)
         return
     retry = ai_store.begin_revision(callback.from_user.id, callback.id, previous["project_id"],
                                    previous["previous"], previous["target"])
     retry = ai_store.consume_revision(callback.from_user.id, retry["id"], previous["corrections"] or "")
     if retry:
-        await _run_revision(callback.message, settings, store, bid_generator, ai_store, retry)
+        await _run_revision(callback.bot, settings, store, bid_generator, ai_store, retry, bidder)
+
+
+# --- The bids section: what waits for a bid, statistics, AI costs ---
+
+
+def _bids_view(settings: Settings, pilot: autopilot.Autopilot, bidder, user_id: int) -> views.View:
+    todo = common.todo_count(user_id)
+    return (formatting.format_bids(sent_today=common.sent_today(bidder), limit=pilot.daily_limit, todo=todo),
+            keyboards.bids_keyboard(todo))
+
+
+def _stats_view(ai_store: AIStore, user_id: int) -> views.View:
+    return (formatting.format_report(formatting.STATS_TITLE, ai_store.bid_stats(user_id)),
+            keyboards.report_keyboard(keyboards.CALLBACK_BIDS_STATS))
+
+
+def _costs_view(ai_store: AIStore, settings: Settings, user_id: int) -> views.View:
+    return (formatting.format_report(formatting.COSTS_TITLE, ai_store.report(user_id, settings.ai_cost_timezone)),
+            keyboards.report_keyboard(keyboards.CALLBACK_BIDS_COSTS))
+
+
+@router.callback_query(F.data.regexp(r"^bids(:|$)"))
+async def bids_section(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
+                       bidder: BrowserBidder | None = None):
+    if not await _guard(callback, need_generator=False):
+        return
+    user_id = callback.from_user.id
+    if callback.data == keyboards.CALLBACK_BIDS_STATS:
+        view = _stats_view(ai_store, user_id)
+    elif callback.data == keyboards.CALLBACK_BIDS_COSTS:
+        view = _costs_view(ai_store, settings, user_id)
+    else:
+        view = _bids_view(settings, await autopilot.load(store, settings, bidder), bidder, user_id)
+    await common.edit(callback, *view)
+    await callback.answer()
 
 
 @router.message(Command("ai_usage"))
-async def usage_command(message: Message, settings: Settings, ai_store: AIStore, state: FSMContext):
+async def usage_command(message: Message, settings: Settings, store: StateStore, ai_store: AIStore,
+                        state: FSMContext):
     await state.clear()
     if not _identity(message):
-        await message.answer(ACCESS_DENIED)
+        await message.answer(OWNER_ONLY)
         return
-    await message.answer(ai_store.report(message.from_user.id, settings.ai_cost_timezone), parse_mode=None)
+    await common.send_panel(message, store, _costs_view(ai_store, settings, message.from_user.id))
 
 
-@router.callback_query(F.data == keyboards.CALLBACK_AI_USAGE)
-async def usage_callback(callback: CallbackQuery, settings: Settings, ai_store: AIStore):
-    if not await _guard(callback, need_generator=False):
+@router.message(Command("bid_stats"))
+async def bid_stats_command(message: Message, store: StateStore, ai_store: AIStore, state: FSMContext):
+    await state.clear()
+    if not _identity(message):
+        await message.answer(OWNER_ONLY)
         return
-    await callback.answer()
-    await callback.message.answer(ai_store.report(callback.from_user.id, settings.ai_cost_timezone), parse_mode=None)
+    await common.send_panel(message, store, _stats_view(ai_store, message.from_user.id))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_BID_SENT_PREFIX))
-async def bid_sent(callback: CallbackQuery, ai_store: AIStore):
+async def bid_sent(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore):
+    """The owner posted the bid on the site by hand."""
     if not await _guard(callback, need_generator=False):
         return
     project_id = callback.data[len(keyboards.CALLBACK_BID_SENT_PREFIX):]
-    if ai_store.mark_bid_sent(callback.from_user.id, project_id):
-        await callback.answer("Отмечено. Сообщу, когда заказчик выберет исполнителя.")
+    if not ai_store.mark_bid_sent(callback.from_user.id, project_id):
+        await callback.answer("Не нашёл этот отклик. Подготовь его заново.", show_alert=True)
+        return
+    common.bid_sent_now(callback.from_user.id)
+    await callback.answer("Отметил. Сообщу, когда заказчик выберет исполнителя.")
+    project = await _find_project(store, settings, project_id)
+    status = formatting.status_marked(settings.ai_cost_timezone)
+    block = formatting.bid_block_from(callback.message.html_text or "")
+    if project is not None:
+        text = formatting.format_project_message(project, status=status, bid_html=block or "")
     else:
-        await callback.answer("Ставка не найдена в журнале", show_alert=True)
+        text = "\n\n".join(part for part in (status, block) if part)
+    await common.edit(callback, text, keyboards.hide_keyboard())
 
 
-def bid_keyboard(project_id: str, result: dict):
-    return keyboards.regen_bid_keyboard(project_id, result["version"], needs_case=result.get("needs_case", False),
-                                        can_place=not bid_gap(result))
+def bid_keyboard(project_id: str, result: dict, *, can_submit: bool = True, url: str = ""):
+    return keyboards.draft_keyboard(project_id, result["version"], url=url,
+                                    can_place=can_submit and not bid_gap(result))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_PLACE_PREFIX))
 async def place_bid(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
                     bidder: BrowserBidder | None = None, source: FreelancehuntSource | None = None):
-    """Post the generated bid on Freelancehunt through the signed-in browser."""
+    """Post the prepared bid on Freelancehunt through the signed-in browser."""
     if not await _guard(callback, need_generator=False):
         return
     user_id = callback.from_user.id
@@ -230,105 +357,85 @@ async def place_bid(callback: CallbackQuery, settings: Settings, store: StateSto
     result = ai_store.bid(user_id, project_id, version)
     project = await _find_project(store, settings, project_id)
     if not result or project is None:
-        await callback.answer("Ставка не найдена. Сгенерируйте её заново у проекта.", show_alert=True)
+        await callback.answer(_STALE, show_alert=True)
         return
     if bidder is None:
-        await callback.answer("Отправка через браузер выключена на сервере (FH_AUTO_SUBMIT).", show_alert=True)
+        await callback.answer(_NO_BROWSER, show_alert=True)
         return
     if await bid_placed(ai_store, source, user_id, project):
-        await callback.answer("Отклик по этому проекту уже сделан.", show_alert=True)
+        await callback.answer(_ALREADY, show_alert=True)
         return
     gap = bid_gap(result)
     if gap:
-        await callback.answer(f"Нельзя отправить автоматически: {gap}.", show_alert=True)
+        await callback.answer(f"Сам отправить не могу: {gap}. Допиши текст и отправь на бирже.", show_alert=True)
         return
     key = (user_id, project_id)
-    if key in _PLACING:
-        await callback.answer("Отклик уже отправляется…")
+    if key in PLACING:
+        await callback.answer(_BUSY)
         return
-    _PLACING.add(key)
+    PLACING.add(key)
     try:
-        await callback.answer("Оставляю отклик…")
-        try:
-            await bidder.submit(order_from_bid(project.url, result))
-        except BidSubmitError as exc:
-            hint = " Войдите в Freelancehunt заново через экран браузера на VPS." if exc.reason == "session" else ""
-            await callback.message.reply(f"⚠️ Отклик не отправлен: {exc}{hint}", parse_mode=None)
-            return
-        ai_store.mark_bid_sent(user_id, project_id)
+        await callback.answer("Отправляю отклик…")
+        target = callback.message.message_id
+        await render(callback.bot, user_id, target, views.busy_view(project, formatting.STATUS_SENDING, result),
+                     fallback=False)
+        await _submit(callback.bot, bidder, store, settings, ai_store, user_id, target, project, result)
     finally:
-        _PLACING.discard(key)
-    try:
-        await callback.message.edit_text(formatting.BID_PLACED + "\n\n" + formatting.format_bid(result["rendered"]),
-                                         parse_mode="HTML", reply_markup=keyboards.hide_keyboard())
-    except TelegramAPIError:
-        await callback.message.answer(formatting.BID_PLACED, parse_mode="HTML")
+        PLACING.discard(key)
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_GEN_PLACE_PREFIX))
+@router.callback_query(F.data.startswith(keyboards.CALLBACK_CARD_GEN_PLACE_PREFIX))
 async def generate_and_place(callback: CallbackQuery, settings: Settings, store: StateStore,
                              bid_generator: BidGenerator | None, ai_store: AIStore, state: FSMContext,
                              bidder: BrowserBidder | None = None, source: FreelancehuntSource | None = None):
-    """Generate a bid and post it right away, unless it has gaps to fill by hand."""
+    """Prepare a bid and post it right away, unless it has gaps to fill by hand."""
     if not await _guard(callback, bid_generator):
         return
     await state.clear()
     user_id = callback.from_user.id
-    project = await _find_project(store, settings, callback.data[len(keyboards.CALLBACK_GEN_PLACE_PREFIX):])
+    project_id, origin = _split(callback.data)
+    project = await _find_project(store, settings, project_id)
     if project is None:
-        await callback.answer("Проект не найден в истории", show_alert=True)
+        await callback.answer(_NOT_FOUND, show_alert=True)
         return
     if bidder is None:
-        await callback.answer("Отправка через браузер выключена на сервере (FH_AUTO_SUBMIT).", show_alert=True)
+        await callback.answer(_NO_BROWSER, show_alert=True)
         return
     if await bid_placed(ai_store, source, user_id, project):
-        await callback.answer("Отклик по этому проекту уже сделан.", show_alert=True)
+        await callback.answer(_ALREADY, show_alert=True)
         return
     key = (user_id, project.id)
-    if key in _PLACING:
-        await callback.answer("Отклик уже отправляется…")
+    if key in PLACING:
+        await callback.answer(_BUSY)
         return
-    _PLACING.add(key)
+    PLACING.add(key)
     try:
-        await callback.answer("Генерирую и оставляю отклик…")
+        await callback.answer("Готовлю и отправляю…")
+        target = await _target(callback, project, origin, formatting.STATUS_PREPARING_AUTO)
         try:
             result = await bid_generator.generate_bid(project, operation_id=f"tg:{user_id}:{callback.id}")
         except (BidGenerationError, QuotaExceededError) as exc:
-            await callback.message.reply(str(exc), parse_mode=None)
+            await render(callback.bot, user_id, target, views.prepare_failed_view(project, str(exc)))
             return
-        note = ""
-        gap = bid_gap(result)
-        if gap:
-            note = f"⚠️ Не отправил автоматически: {gap}."
-        else:
-            try:
-                await bidder.submit(order_from_bid(project.url, result))
-            except BidSubmitError as exc:
-                note = f"⚠️ Отклик не отправлен: {exc}"
-                if exc.reason == "session":
-                    note += " Войдите в Freelancehunt заново через экран браузера на VPS."
-            else:
-                ai_store.mark_bid_sent(user_id, project.id)
+        if bid_gap(result):
+            await render(callback.bot, user_id, target, _draft(project, project.id, result, bidder))
+            return
+        await _submit(callback.bot, bidder, store, settings, ai_store, user_id, target, project, result)
     finally:
-        _PLACING.discard(key)
-    if note:
-        await callback.message.reply(html.escape(note) + "\n\n" + formatting.format_bid(result["rendered"]),
-                                     parse_mode="HTML", reply_markup=bid_keyboard(project.id, result))
-        return
-    await callback.message.reply(formatting.BID_PLACED + "\n\n" + formatting.format_bid(result["rendered"]),
-                                 parse_mode="HTML", reply_markup=keyboards.hide_keyboard())
-    card = callback.message.html_text or ""
-    if formatting.BID_NOT_PLACED in card:
-        try:
-            await callback.message.edit_text(
-                card.replace(formatting.BID_NOT_PLACED, formatting.BID_PLACED), parse_mode="HTML",
-                reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True, bid_placed=True))
-        except TelegramAPIError:
-            log.warning("could not mark project card %s as placed", project.id)
+        PLACING.discard(key)
 
 
 TODO_LIMIT = 60
-TODO_LABEL = "🎯 Не сделан отклик"
+TODO_LABEL = "🎯 Без отклика"
+
+
+async def _todo_view(user_id: int, page: int, settings: Settings, store: StateStore, ai_store: AIStore,
+                     source, screener) -> views.View:
+    todo = await _todo_projects(user_id, settings, store, ai_store, source, screener)
+    common.remember_todo(user_id, len(todo))
+    return views.projects_page_view(todo, page, settings, label=TODO_LABEL,
+                                    nav_prefix=keyboards.CALLBACK_TODO_PREFIX)
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_TODO_PREFIX))
@@ -338,21 +445,31 @@ async def todo_list(callback: CallbackQuery, settings: Settings, store: StateSto
     if not await _guard(callback, need_generator=False):
         return
     if screener is None:
-        await callback.answer("AI-проверка выключена: список подходящих проектов недоступен.", show_alert=True)
+        await callback.answer("Фильтр ИИ выключен, поэтому списка подходящих проектов нет.", show_alert=True)
         return
     try:
         page = max(0, int(callback.data[len(keyboards.CALLBACK_TODO_PREFIX):] or 0))
     except ValueError:
         page = 0
     await callback.answer("Проверяю проекты…")
-    todo = await _todo_projects(callback.from_user.id, settings, store, ai_store, source, screener)
-    text, markup = projects_page_view(todo, page, settings, label=TODO_LABEL,
-                                      nav_prefix=keyboards.CALLBACK_TODO_PREFIX)
-    try:
-        await callback.message.edit_text(text, reply_markup=markup)
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc):
-            await callback.message.answer(text, reply_markup=markup)
+    view = await _todo_view(callback.from_user.id, page, settings, store, ai_store, source, screener)
+    if not await common.edit(callback, *view):
+        await callback.message.answer(view[0], reply_markup=view[1], disable_web_page_preview=True)
+
+
+@router.message(Command("todo"))
+async def todo_command(message: Message, settings: Settings, store: StateStore, ai_store: AIStore,
+                       state: FSMContext, source: FreelancehuntSource | None = None, screener=None):
+    await state.clear()
+    if not _identity(message):
+        await message.answer(OWNER_ONLY)
+        return
+    if screener is None:
+        await message.answer("Фильтр ИИ выключен, поэтому списка подходящих проектов нет.",
+                             reply_markup=keyboards.hide_keyboard())
+        return
+    view = await _todo_view(message.from_user.id, 0, settings, store, ai_store, source, screener)
+    await common.send_panel(message, store, view)
 
 
 async def _todo_projects(user_id, settings, store, ai_store, source, screener) -> list[Project]:
@@ -376,71 +493,89 @@ async def _todo_projects(user_id, settings, store, ai_store, source, screener) -
     return sorted(open_, key=lambda p: p.published_ts, reverse=True)
 
 
-@router.message(Command("bid_stats"))
-async def bid_stats_command(message: Message, ai_store: AIStore, state: FSMContext):
-    await state.clear()
-    if not _identity(message):
-        await message.answer(ACCESS_DENIED)
-        return
-    await message.answer(ai_store.bid_stats(message.from_user.id), parse_mode=None)
-
-
 @router.message()
 async def correction_message(message: Message, settings: Settings, store: StateStore,
-                             bid_generator: BidGenerator | None, ai_store: AIStore):
+                             bid_generator: BidGenerator | None, ai_store: AIStore,
+                             bidder: BrowserBidder | None = None):
+    """The owner's answer to "what to fix in the text?"."""
     if not _identity(message):
         return
-    pending = ai_store.waiting_revision(message.from_user.id)
+    user_id = message.from_user.id
+    pending = ai_store.waiting_revision(user_id)
     if not pending:
         return
     if pending["expires"] <= time.time():
-        ai_store.cancel_revision(message.from_user.id, pending["id"])
-        await message.answer("Время ожидания истекло. Нажмите «Новый вариант» снова.")
+        ai_store.cancel_revision(user_id, pending["id"])
+        await _drop_prompt(message.bot, user_id, pending["id"])
+        await message.answer(formatting.REVISION_EXPIRED, reply_markup=keyboards.hide_keyboard())
         return
     text = (message.text or "").strip()
     if text.startswith("/"):
-        ai_store.cancel_waiting(message.from_user.id)
+        ai_store.cancel_waiting(user_id)
+        await _drop_prompt(message.bot, user_id, pending["id"])
         return
+
+    async def again(error: str) -> None:
+        """Keep waiting: the question is redrawn with what was wrong."""
+        await common.delete(message)
+        view = (f"{error}\n\n{formatting.REVISION_PROMPT}", keyboards.revision_keyboard(pending["id"]))
+        if not await render(message.bot, user_id, _PROMPTS.get(pending["id"]), view, fallback=False):
+            sent = await message.answer(*view[:1], reply_markup=view[1])
+            _PROMPTS[pending["id"]] = sent.message_id
+
     if not text or len(text) > _MAX_CORRECTIONS:
-        await message.answer("Отправьте корректировки обычным непустым текстом, до 2000 символов, или нажмите «Пропустить».")
+        await again(formatting.REVISION_BAD_TEXT)
         return
     if _REPRICE.search(_KEEP_PRICE.sub("", text)):
-        await message.answer("Эта операция меняет только текст. Цена, часы, курс и сроки остаются прежними. Напишите пожелания к тексту или отмените операцию.")
+        await again(formatting.REVISION_NO_REPRICE)
         return
     if bid_generator is None:
-        ai_store.cancel_waiting(message.from_user.id)
-        await message.answer("AI выключен. После настройки ключа нажмите «Новый вариант» снова.")
+        ai_store.cancel_waiting(user_id)
+        await _drop_prompt(message.bot, user_id, pending["id"])
+        await message.answer(formatting.REVISION_AI_OFF, reply_markup=keyboards.hide_keyboard())
         return
-    revision = ai_store.consume_revision(message.from_user.id, pending["id"], text, event=f"message:{message.message_id}")
+    revision = ai_store.consume_revision(user_id, pending["id"], text, event=f"message:{message.message_id}")
     if revision:
-        await _run_revision(message, settings, store, bid_generator, ai_store, revision)
+        await common.delete(message)
+        await _drop_prompt(message.bot, user_id, pending["id"])
+        await _run_revision(message.bot, settings, store, bid_generator, ai_store, revision, bidder)
 
 
-async def _run_revision(message, settings, store, generator, ai_store, revision):
+async def _run_revision(bot, settings, store, generator, ai_store, revision, bidder=None):
+    user_id, target = revision["user_id"], revision["target"]
+    previous = revision["previous"]
+    project = await _find_project(store, settings, revision["project_id"])
+    if project is None:
+        ai_store.finish_revision(revision["id"], "failed")
+        await bot.send_message(user_id, _NOT_FOUND, reply_markup=keyboards.retry_ai_keyboard(revision["id"]))
+        return
+    await render(bot, user_id, target, views.busy_view(project, formatting.STATUS_REWRITING, previous),
+                 fallback=False)
     try:
-        project = await _find_project(store, settings, revision["project_id"])
-        if project is None:
-            raise BidGenerationError("Проект не найден в вашей истории.")
         result = await generator.generate_bid(project, operation_id=revision["id"],
-                    previous=revision["previous"], corrections=revision["corrections"] or "")
+                    previous=previous, corrections=revision["corrections"] or "")
     except (BidGenerationError, QuotaExceededError) as exc:
         ai_store.finish_revision(revision["id"], "failed")
-        await message.answer(str(exc), parse_mode=None, reply_markup=keyboards.retry_ai_keyboard(revision["id"]))
+        # The old text stays, with the reason and a way to try again.
+        await render(bot, user_id, target,
+                     _draft(project, project.id, previous, bidder, retry_operation=revision["id"],
+                            failure=str(exc)))
         return
-    await _deliver(message, ai_store, revision, result)
+    await _deliver(bot, ai_store, revision, result, project, bidder)
 
 
-async def _deliver(message, ai_store, revision, result):
+async def _deliver(bot, ai_store, revision, result, project=None, bidder=None):
     saved = json.dumps(result, ensure_ascii=False)
     # Persist before any Telegram side effect. A delivery retry costs no tokens.
     ai_store.finish_revision(revision["id"], "success", saved)
+    text, markup = _draft(project, revision["project_id"], result, bidder)
     try:
-        await message.bot.edit_message_text(chat_id=revision["user_id"], message_id=revision["target"],
-            text=formatting.format_bid(result["rendered"]), parse_mode="HTML",
-            reply_markup=bid_keyboard(revision["project_id"], result))
+        await bot.edit_message_text(chat_id=revision["user_id"], message_id=revision["target"],
+                                    text=text, parse_mode="HTML", reply_markup=markup,
+                                    disable_web_page_preview=True)
     except TelegramAPIError as exc:
         if isinstance(exc, TelegramBadRequest) and "message is not modified" in str(exc):
             return
         ai_store.finish_revision(revision["id"], "delivery_failed", saved)
-        await message.answer("Новый вариант сохранён, но сообщение не обновилось. Повторная отправка не вызывает AI.",
-                             reply_markup=keyboards.retry_ai_keyboard(revision["id"]))
+        await bot.send_message(revision["user_id"], formatting.DELIVERY_FAILED,
+                               reply_markup=keyboards.retry_ai_keyboard(revision["id"]))

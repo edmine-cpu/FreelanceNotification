@@ -1,0 +1,149 @@
+"""The owner's autopilot screen: mode, daily limit, categories, budget, pause."""
+
+import time
+
+from aiogram import F, Router
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app import autopilot
+from app.config import Settings
+from app.storage import StateStore
+
+from .. import formatting, keyboards, views
+from . import common
+from .common import OWNER_ONLY, edit, ensure_allowed, is_owner
+
+router = Router(name="autopilot")
+
+_NO_BROWSER = "Отправка откликов на сервере не включена. Доступны «Черновики» и «Выкл»."
+
+
+def _signed_in(bidder) -> bool | None:
+    if bidder is None:
+        return None
+    try:
+        return bool(bidder.signed_in())
+    except Exception:
+        return None
+
+
+async def screen(settings: Settings, store: StateStore, bidder) -> views.View:
+    pilot = await autopilot.load(store, settings, bidder)
+    return views.autopilot_view(pilot, settings, sent_today=common.sent_today(bidder),
+                                signed_in=_signed_in(bidder))
+
+
+@router.message(Command("autopilot"))
+async def autopilot_command(message: Message, settings: Settings, store: StateStore, state: FSMContext,
+                            bidder=None) -> None:
+    await state.clear()
+    if not is_owner(message):
+        await message.answer(OWNER_ONLY)
+        return
+    await common.send_panel(message, store, await screen(settings, store, bidder))
+
+
+@router.callback_query(F.data.regexp(r"^ap(:|$)"))
+async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: StateStore,
+                           state: FSMContext, bidder=None) -> None:
+    if not await ensure_allowed(callback, settings):
+        return
+    await state.clear()
+    parts = (callback.data or "").split(":")[1:]
+    section = parts[0] if parts else ""
+    value = parts[1] if len(parts) > 1 else ""
+    pilot = await autopilot.load(store, settings, bidder)
+    categories = settings.categories
+    skill_ids = [category.skill_id for category in categories]
+    toast = ""
+
+    if section == "mode" and value in autopilot.MODES:
+        if value == autopilot.MODE_AUTO and not pilot.can_submit:
+            await callback.answer(_NO_BROWSER, show_alert=True)
+            return
+        if value == autopilot.MODE_AUTO and pilot.effective_mode != autopilot.MODE_AUTO and parts[2:] != ["ok"]:
+            await edit(callback, formatting.format_autopilot_confirm(pilot, skill_ids),
+                       keyboards.autopilot_confirm_keyboard())
+            await callback.answer()
+            return
+        await store.update_prefs(autopilot_mode=value)
+        toast = f"Режим: {formatting.MODE_NAMES[value]}"
+    elif section == "limit":
+        limit = _int(value)
+        if not value or not 1 <= limit <= autopilot.MAX_LIMIT:
+            await edit(callback, formatting.format_autopilot_limit(pilot, common.sent_today(bidder)),
+                       keyboards.autopilot_limit_keyboard(pilot, views.limit_presets(settings, pilot)))
+            await callback.answer()
+            return
+        # A new limit also re-arms the "limit reached" notice for today.
+        await store.update_prefs(autopilot_limit=limit, limit_alert_day=None)
+        toast = f"Лимит: {limit} в день"
+    elif section in {"cats", "cat"}:
+        off = set(pilot.off_skill_ids)
+        page = 0
+        if section == "cat":
+            skill_id = _int(value)
+            page = _int(parts[2]) if len(parts) > 2 else 0
+            if skill_id in skill_ids:
+                off.symmetric_difference_update({skill_id})
+                name = next(category.name for category in categories if category.skill_id == skill_id)
+                toast = f"Автопилот в «{name}»: {'выключен' if skill_id in off else 'включён'}"[:190]
+        elif value == "all":
+            off.clear()
+            toast = "Отметил все"
+        else:
+            page = _int(value)
+        if toast:
+            # Exclusions are stored, so a category added later is on by default.
+            await store.update_prefs(autopilot_off_skills=sorted(off & set(skill_ids)) or None)
+            pilot = await autopilot.load(store, settings, bidder)
+        await edit(callback, formatting.AUTOPILOT_CATEGORIES,
+                   keyboards.autopilot_categories_keyboard(pilot, categories, page))
+        await callback.answer(toast)
+        return
+    elif section == "maybe":
+        if value not in autopilot.MAYBE_MODES:
+            await edit(callback, formatting.AUTOPILOT_MAYBE, keyboards.autopilot_maybe_keyboard(pilot))
+            await callback.answer()
+            return
+        await store.update_prefs(autopilot_maybe=value)
+        toast = "Сохранил"
+    elif section in {"budget", "nobudget"}:
+        if section == "nobudget":
+            await store.update_prefs(autopilot_no_budget=not pilot.bid_without_budget)
+            toast = "Сохранил"
+        elif value and _int(value) in autopilot.BUDGET_PRESETS:
+            await store.update_prefs(autopilot_min_budget=_int(value) or None)
+            toast = "Сохранил"
+        pilot = await autopilot.load(store, settings, bidder)
+        await edit(callback, formatting.AUTOPILOT_BUDGET, keyboards.autopilot_budget_keyboard(pilot))
+        await callback.answer(toast)
+        return
+    elif section == "pause":
+        if value == "inf":
+            await store.update_prefs(autopilot_pause_until="inf")
+        elif _int(value):
+            await store.update_prefs(autopilot_pause_until=time.time() + _int(value) * 60)
+        else:
+            await edit(callback, formatting.AUTOPILOT_PAUSE, keyboards.autopilot_pause_keyboard())
+            await callback.answer()
+            return
+        toast = "Автопилот на паузе"
+    elif section == "resume":
+        await store.update_prefs(autopilot_pause_until=None)
+        toast = "Автопилот снова работает"
+    elif section == "unblock":
+        await store.update_prefs(autopilot_blocked=None)
+        toast = "Продолжаю. Следующий отклик отправлю сам."
+
+    await edit(callback, *await screen(settings, store, bidder))
+    await callback.answer(toast)
+
+
+def _int(raw: str) -> int:
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0

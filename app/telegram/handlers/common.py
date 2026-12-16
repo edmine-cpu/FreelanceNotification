@@ -1,0 +1,175 @@
+"""What every handler needs: showing a screen, the owner check, shared state."""
+
+import logging
+import time
+
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+
+from app import autopilot
+from app.ai.policy import ai_allowed
+from app.config import Settings
+from app.storage import StateStore
+
+from .. import keyboards, views
+
+log = logging.getLogger(__name__)
+
+OWNER_ONLY = "Это доступно только владельцу бота."
+NOT_YOURS = "Эта кнопка тебе недоступна."
+OPEN_FAILED = "Не получилось открыть. Попробуй ещё раз."
+
+# Projects whose bid is being posted now: a second click, or the autopilot
+# working on the same project, must not post it twice.
+PLACING: set[tuple[int, str]] = set()
+
+# The owner's count of matching projects without a bid, from the last time the
+# list was built. Building it asks the AI filter and the site, so the main
+# screen shows the remembered number rather than recount on every open.
+_TODO: dict[int, tuple[float, int]] = {}
+_TODO_TTL = 30 * 60
+
+
+def remember_todo(user_id: int, count: int) -> None:
+    _TODO[user_id] = (time.monotonic(), count)
+
+
+def todo_count(user_id: int) -> int | None:
+    saved = _TODO.get(user_id)
+    if not saved or time.monotonic() - saved[0] > _TODO_TTL:
+        return None
+    return saved[1]
+
+
+def bid_sent_now(user_id: int) -> None:
+    saved = _TODO.get(user_id)
+    if saved and saved[1] > 0:
+        _TODO[user_id] = (saved[0], saved[1] - 1)
+
+
+def is_owner(event: CallbackQuery | Message) -> bool:
+    return bool(event.from_user) and ai_allowed(event.from_user.id)
+
+
+def sent_today(bidder) -> int | None:
+    """Bids posted through the browser today; None when the browser is off."""
+    if bidder is None:
+        return None
+    try:
+        return int(bidder.sent_today())
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+async def edit(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None,
+               *, parse_mode: str | None = "HTML") -> bool:
+    """Redraw the message the button belongs to."""
+    try:
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode,
+                                         disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc):
+            return True
+        log.exception("editMessageText failed")
+        return False
+    except TelegramAPIError:
+        log.exception("editMessageText failed")
+        return False
+    return True
+
+
+async def delete(message: Message) -> bool:
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        return False
+    return True
+
+
+async def send_panel(message: Message, store: StateStore, view: views.View, *, keep_command: bool = False) -> None:
+    """Answer a command with a fresh panel and remove the previous one, so the
+    chat keeps a single navigation message."""
+    text, markup = view
+    try:
+        sent = await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramAPIError:
+        log.exception("failed to send the panel")
+        return
+    previous = (await store.prefs()).get("panel_id")
+    await store.update_prefs(panel_id=sent.message_id)
+    if isinstance(previous, int) and previous != sent.message_id:
+        try:
+            await message.bot.delete_message(chat_id=message.chat.id, message_id=previous)
+        except TelegramAPIError:
+            pass
+    if not keep_command:
+        await delete(message)
+
+
+async def show(event: CallbackQuery | Message, store: StateStore, view: views.View) -> None:
+    """A button redraws its message; a command gets a new panel."""
+    if isinstance(event, CallbackQuery):
+        await edit(event, *view)
+    else:
+        await send_panel(event, store, view)
+
+
+async def main_view(settings: Settings, store: StateStore, bidder, user_id: int) -> views.View:
+    prefs = await store.prefs()
+    active = await store.is_active()
+    owner = ai_allowed(user_id)
+    watched = {category.skill_id for category in settings.categories}
+    return views.main_view(
+        settings,
+        active=active,
+        pause_until=prefs.get("pause_until") if not active else None,
+        muted=len(await store.muted_skill_ids() & watched),
+        pilot=await autopilot.load(store, settings, bidder) if owner else None,
+        sent_today=sent_today(bidder) if owner else None,
+        todo=todo_count(user_id) if owner else None,
+    )
+
+
+async def ensure_allowed(callback: CallbackQuery, settings: Settings) -> bool:
+    """The button belongs to this user's private chat, and to their role."""
+    data = callback.data or ""
+    if data.startswith(keyboards.OWNER_ONLY_PREFIXES) and not ai_allowed(callback.from_user.id):
+        await callback.answer(OWNER_ONLY, show_alert=True)
+        return False
+    if (
+        callback.message is not None
+        and str(callback.message.chat.id) == str(settings.telegram_chat_id)
+        and str(callback.from_user.id) == str(settings.telegram_chat_id)
+    ):
+        return True
+    await callback.answer(NOT_YOURS, show_alert=True)
+    return False
+
+
+async def render(bot, chat_id, message_id: int | None, view: views.View, *, fallback: bool = True,
+                 reply_to: int | None = None) -> bool:
+    """Redraw a project's message. When it cannot be edited (deleted by the
+    user, too old), the same state is sent as a new message instead."""
+    text, markup = view
+    if message_id is not None:
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+                                        reply_markup=markup, parse_mode="HTML",
+                                        disable_web_page_preview=True)
+            return True
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc):
+                return True
+            log.warning("could not redraw message %s: %s", message_id, exc)
+        except TelegramAPIError as exc:
+            log.warning("could not redraw message %s: %s", message_id, exc)
+    if not fallback:
+        return False
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup, parse_mode="HTML",
+                               disable_web_page_preview=True,
+                               **({"reply_to_message_id": reply_to} if reply_to else {}))
+    except TelegramAPIError:
+        log.exception("could not send the message again")
+        return False
+    return True

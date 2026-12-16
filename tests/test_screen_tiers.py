@@ -26,8 +26,9 @@ class ScreenTierTests(unittest.TestCase):
     def test_maybe_note_in_notification(self):
         self.assertNotIn("🤔", formatting.format_project_notification(project()))
         text = formatting.format_project_notification(project(), maybe_note="<смешанный стек>")
-        self.assertIn("🤔 <i>Под вопросом: &lt;смешанный стек&gt;</i>", text)
-        self.assertIn("🤔 <i>Под вопросом</i>", formatting.format_project_notification(project(), maybe_note=""))
+        self.assertIn("🤔 Под вопросом: &lt;смешанный стек&gt;", text)
+        self.assertTrue(formatting.format_project_notification(project(), maybe_note="").endswith("🤔 Под вопросом"))
+        self.assertIn("🎯 Подходит", formatting.format_project_notification(project(), tier="core"))
 
 
 class StartupTests(unittest.IsolatedAsyncioTestCase):
@@ -63,17 +64,21 @@ class AutoBidTests(unittest.IsolatedAsyncioTestCase):
                 bot.send_message.return_value = SimpleNamespace(message_id=555)
                 generator = Mock(generate_bid=AsyncMock(return_value={"rendered": "Здравствуйте.", "version": "v1"}))
                 screener = Mock(screen=AsyncMock(return_value=SimpleNamespace(allowed=True, tier=tier, reason="")))
-                notifier = NotifierLoop(bot, Mock(), Mock(), SimpleNamespace(telegram_chat_id="1", ai_auto_bid=True),
+                store = Mock(prefs=AsyncMock(return_value={}))
+                notifier = NotifierLoop(bot, store, Mock(), SimpleNamespace(telegram_chat_id="1", ai_auto_bid=True),
                                         screener=screener, bid_generator=generator, user_id=uid)
                 await notifier._passes_primary_check(project())
                 self.assertTrue(await notifier._send_project(project()))
                 await asyncio.gather(*list(loop_module._BACKGROUND))
                 self.assertEqual(generator.generate_bid.await_count, int(expected))
-                self.assertEqual(bot.send_message.await_count, 1 + int(expected))
+                # The bid is written into the notification itself, not sent as a second message.
+                self.assertEqual(bot.send_message.await_count, 1)
+                self.assertEqual(bot.edit_message_text.await_count, int(expected))
                 if expected:
-                    reply = bot.send_message.await_args_list[1].kwargs
-                    self.assertEqual((reply["text"], reply["reply_to_message_id"]), ("<pre>Здравствуйте.</pre>", 555))
-                    buttons = [b.callback_data for row in reply["reply_markup"].inline_keyboard for b in row]
+                    draft = bot.edit_message_text.await_args.kwargs
+                    self.assertEqual(draft["message_id"], 555)
+                    self.assertTrue(draft["text"].endswith("<pre>Здравствуйте.</pre>"))
+                    buttons = [b.callback_data for row in draft["reply_markup"].inline_keyboard for b in row]
                     self.assertIn("sent:1", buttons)
 
 

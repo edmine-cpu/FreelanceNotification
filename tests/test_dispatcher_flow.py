@@ -99,6 +99,10 @@ class DispatcherFlowTest(unittest.IsolatedAsyncioTestCase):
                 await dp.storage.close()
                 await dp.fsm.events_isolation.close()
                 await bot.session.close()
+                # Routers are module-level: detach them so another test can build a dispatcher.
+                for router in dp.sub_routers:
+                    router._parent_router = None
+                dp.sub_routers.clear()
 
 
 if __name__ == "__main__":

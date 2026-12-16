@@ -16,7 +16,7 @@ from app.notifier.public import PublicNotifier
 from app.rates import RatesProvider
 from app.source import FreelancehuntSource
 from app.storage.users import UserContext, UserRegistry
-from app.telegram import build_bot, build_dispatcher
+from app.telegram import build_bot, build_dispatcher, setup_commands
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +87,12 @@ async def run(settings: Settings) -> None:
     dispatcher = build_dispatcher(settings, registry, generator_for, source, ai_store=ai_store, bidder=bidder,
                                   screener=screener)
     notifier = PublicNotifier(bot, registry, source, settings, generator_for, screener, bidder=bidder)
+
+    try:
+        await setup_commands(bot, AI_OWNER_ID)
+    except Exception:
+        # The menu is a convenience: the bot works without it.
+        log.warning("could not set the command menu", exc_info=True)
 
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)

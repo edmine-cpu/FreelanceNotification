@@ -13,6 +13,7 @@ GitHub: `edmine-cpu/FreelanceNotification`; production-ветка — `main`.
 - Карта кода: `app/telegram/` — команды и кнопки; `app/notifier/` — рассылка;
   `app/source/` — Freelancehunt API; `app/ai/` — генерация и цены;
   `app/storage/` — состояние пользователей; `app/config.py` — настройки;
+  `app/autopilot.py` — настройки автопилота владельца (режим, лимит, категории);
   `deploy/` — автодеплой; `tests/` — unittest.
 - Делай минимальную законченную правку. Не добавляй попутный рефакторинг,
   зависимости, новые инструменты, планы или субагентов для простой задачи.

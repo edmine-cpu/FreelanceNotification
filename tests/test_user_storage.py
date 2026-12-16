@@ -277,7 +277,7 @@ class UserRegistryTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(CallbackQuery, "answer", new_callable=AsyncMock) as answer:
             await middleware(handler, callback, {})
             answer.assert_awaited_once()
-            self.assertIn("/start", answer.await_args.args[0])
+            self.assertIn("/menu", answer.await_args.args[0])
         handler.assert_not_awaited()
         self.assertEqual(await registry.users(), [])
 

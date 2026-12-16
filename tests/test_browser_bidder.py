@@ -76,12 +76,13 @@ class FormAmountTests(unittest.TestCase):
 
 
 class AutoSubmitTests(unittest.IsolatedAsyncioTestCase):
-    async def run_core(self, bid, bidder, uid=AI_OWNER_ID):
+    async def run_core(self, bid, bidder, uid=AI_OWNER_ID, prefs=None):
         bot = AsyncMock()
         bot.send_message.return_value = SimpleNamespace(message_id=555)
         generator = Mock(generate_bid=AsyncMock(return_value=bid), store=Mock())
         screener = Mock(screen=AsyncMock(return_value=SimpleNamespace(allowed=True, tier="core", reason="")))
-        notifier = NotifierLoop(bot, Mock(), Mock(), SimpleNamespace(telegram_chat_id="1", ai_auto_bid=False),
+        store = Mock(prefs=AsyncMock(return_value=prefs or {}), update_prefs=AsyncMock())
+        notifier = NotifierLoop(bot, store, Mock(), SimpleNamespace(telegram_chat_id="1", ai_auto_bid=False),
                                 screener=screener, bid_generator=generator, user_id=uid, bidder=bidder)
         await notifier._passes_primary_check(project())
         self.assertTrue(await notifier._send_project(project()))
@@ -93,34 +94,41 @@ class AutoSubmitTests(unittest.IsolatedAsyncioTestCase):
         bot, generator = await self.run_core(result(), bidder)
         order = bidder.submit.await_args.args[0]
         self.assertEqual((order.url, order.amount, order.days), (URL, Decimal("300"), 4))
-        reply = bot.send_message.await_args_list[1].kwargs
-        self.assertTrue(reply["text"].startswith("✅ <b>Отклик сделан</b>"))
-        self.assertEqual(reply["reply_to_message_id"], 555)
         generator.store.mark_bid_sent.assert_called_once_with(AI_OWNER_ID, "1")
-        self.assertIn("Отклик не сделан", bot.send_message.await_args_list[0].kwargs["text"])
+        # One message for the project: the notification says the bid is on its way...
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Готовлю и отправляю отклик", bot.send_message.await_args.kwargs["text"])
+        # ...and is then redrawn with the sent bid.
         edited = bot.edit_message_text.await_args.kwargs
         self.assertEqual(edited["message_id"], 555)
-        self.assertIn("Отклик сделан", edited["text"])
-        self.assertNotIn("не сделан", edited["text"])
+        self.assertIn("✅ <b>Отклик отправлен</b>", edited["text"])
+        self.assertIn("автопилот", edited["text"])
+        self.assertIn("<pre>Здравствуйте.", edited["text"])
 
     async def test_bid_with_gap_is_not_placed(self):
         bidder = Mock(submit=AsyncMock())
         bot, generator = await self.run_core(result(needs_case=True), bidder)
         bidder.submit.assert_not_awaited()
-        reply = bot.send_message.await_args_list[1].kwargs
-        self.assertIn("Автоотклик не отправлен", reply["text"])
+        draft = bot.edit_message_text.await_args.kwargs
+        self.assertIn("Нет похожего кейса", draft["text"])
+        buttons = [b.callback_data for row in draft["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("sent:1", buttons)
+        self.assertFalse([b for b in buttons if (b or "").startswith("place:")])
         generator.store.mark_bid_sent.assert_not_called()
+        # An edit makes no sound, so the owner is told that this bid waits for them.
+        ping = bot.send_message.await_args_list[1].kwargs
+        self.assertIn("нужно дописать", ping["text"])
+        self.assertEqual(ping["reply_to_message_id"], 555)
 
     async def test_browser_failure_falls_back_to_manual_bid(self):
         bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("session", "Сессия Freelancehunt истекла.")))
         bot, generator = await self.run_core(result(), bidder)
-        reply = bot.send_message.await_args_list[1].kwargs
-        self.assertIn("Сессия Freelancehunt истекла", reply["text"])
-        self.assertIn("Войдите", reply["text"])
-        buttons = [b.callback_data for row in reply["reply_markup"].inline_keyboard for b in row]
+        draft = bot.edit_message_text.await_args.kwargs
+        self.assertIn("Черновик готов", draft["text"])
+        self.assertIn("нужен вход в Freelancehunt", draft["text"])
+        buttons = [b.callback_data for row in draft["reply_markup"].inline_keyboard for b in row]
         self.assertIn("place:1:v1", buttons)
         generator.store.mark_bid_sent.assert_not_called()
-        bot.edit_message_text.assert_not_awaited()
 
     async def test_other_users_never_submit(self):
         bidder = Mock(submit=AsyncMock())
@@ -146,8 +154,8 @@ class BidKeyboardTests(unittest.TestCase):
 
     def test_project_card_status_and_generate_button(self):
         from app.telegram import formatting, keyboards
-        self.assertIn("Отклик сделан", formatting.format_project_notification(project(), bid_placed=True))
-        self.assertIn("Отклик не сделан", formatting.format_project_notification(project(), bid_placed=False))
+        self.assertIn("Отклик отправлен", formatting.format_project_notification(project(), bid_placed=True))
+        self.assertNotIn("Отклик", formatting.format_project_notification(project(), bid_placed=False))
         self.assertNotIn("Отклик", formatting.format_project_notification(project()))
         def gen(**kw):
             return [b.callback_data for row in keyboards.project_detail_keyboard(project(), ai_enabled=True, **kw)
