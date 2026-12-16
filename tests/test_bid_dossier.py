@@ -186,6 +186,21 @@ class GeneratorTests(unittest.IsolatedAsyncioTestCase):
         fixed = await self.generate(denial, self.answer("👋 Здравствуйте!\nДелал бота записи. С CRM тоже работал."))
         self.assertIn("С CRM тоже работал.", fixed["rendered"])
 
+    async def test_vague_project_takes_the_clients_budget_for_the_form(self):
+        vague = {**self.answer("👋 Здравствуйте!\nДелал бота записи"), "scope_tier": "omit"}
+        with patch("test_bid_dossier.project", lambda text: Project(
+                "7", "https://freelancehunt.com/project/x/7.html", "Бот", "5000 UAH", text, "", "", 0)):
+            result = await self.generate(vague)
+        self.assertEqual(result["quote"]["tier"], "omit")
+        self.assertEqual((result["budget_quote"]["amount"], result["budget_quote"]["currency"]), ("5000", "UAH"))
+        self.assertNotIn("5000", result["rendered"])
+        self.assertEqual(bid_gap(result), "")
+        without = await self.generate(vague)
+        self.assertIsNone(without["budget_quote"])
+        self.assertIn("не указал бюджет", bid_gap(without))
+        priced = await self.generate(self.answer("👋 Здравствуйте!\nДелал бота записи"))
+        self.assertIsNone(priced["budget_quote"])
+
     def test_denials_of_experience_are_recognised(self):
         from app.ai.bid_generator import _NO_EXPERIENCE_RE
         for text in ["С Bitrix раньше не работал", "Опыта с 1С у меня нет", "У меня нет опыта в Laravel",

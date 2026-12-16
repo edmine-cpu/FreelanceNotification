@@ -14,7 +14,7 @@ from .project_text import normalize_project_text
 from .pricing import (
     ALLOWED_TIERS, BID_TIERS, DEFAULT_HOURLY_RATE_USD, InMemoryQuoteStore, Language,
     PricingEngine, PricingQuote, QuoteService, QuoteStore, RatesSource, ScopeEstimator,
-    StaticRatesSource, SCOPE_PROMPT_FILE, fill_tokens, input_fingerprint, normalize_dashes,
+    StaticRatesSource, SCOPE_PROMPT_FILE, budget_quote, fill_tokens, input_fingerprint, normalize_dashes,
     quote_tokens, render_bid,
 )
 from .cases import case_ids, dossier_durations, dossier_text, load_cases
@@ -177,7 +177,7 @@ class BidGenerator:
             + "\n\n" + dossier_text(cases)
         )
         identity = getattr(self._client, "cache_identity", [getattr(self._client, "model", "test")])
-        key = fingerprint("bid-v3", self.user_id, project.id, input_fingerprint(project), lang,
+        key = fingerprint("bid-v4", self.user_id, project.id, input_fingerprint(project), lang,
                           prompt, examples, cases, profile, identity, project.client_name)
         if previous and (previous.get("project_id") != project.id or previous.get("user_id") != self.user_id
                          or previous.get("project_fingerprint") != input_fingerprint(project)):
@@ -264,7 +264,9 @@ class BidGenerator:
                 result = {"user_id": self.user_id, "project_id": project.id, "version": uuid.uuid4().hex,
                           "key": key, "project_fingerprint": input_fingerprint(project),
                           "rendered": rendered, "prose": prose, "quote": quote.to_dict(), "language": lang,
-                          "needs_case": False}
+                          "needs_case": False,
+                          # No price of our own: the form takes the client's budget.
+                          "budget_quote": budget_quote(project, quote) if quote.omitted else None}
                 self.store.save(self.user_id, key, result)
                 self.store.finish(operation_id, "success", result)
                 self.store.log_bid(self.user_id, project, quote.to_dict())

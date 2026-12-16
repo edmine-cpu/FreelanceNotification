@@ -71,7 +71,11 @@ def bid_gap(result: dict) -> str:
     quote = result.get("quote") or {}
     if result.get("needs_case"):
         return "в отклике есть строка [ ] для кейса"
-    if quote.get("tier") == "omit" or not quote.get("amount") or not quote.get("deadline"):
+    if result.get("budget_quote"):
+        pass  # no price of our own, the form takes the client's budget
+    elif quote.get("tier") == "omit":
+        return "у отклика нет цены и срока, а заказчик не указал бюджет"
+    elif not quote.get("amount") or not quote.get("deadline"):
         return "у отклика нет цены и срока"
     if len(result.get("rendered", "").strip()) < _MIN_COMMENT:
         return "текст отклика пустой"
@@ -102,6 +106,11 @@ def order_from_bid(url: str, result: dict) -> BidOrder:
     if gap:
         raise BidSubmitError("gap", gap)
     quote = result["quote"]
+    budget = result.get("budget_quote")
+    if budget:
+        return BidOrder(url=url, comment=result["rendered"].strip(), amount=Decimal(str(budget["amount"])),
+                        currency=str(budget["currency"]).upper(), days=int(budget["days"]),
+                        fx=dict(quote.get("fx_snapshot") or {}))
     return BidOrder(
         url=url,
         comment=result["rendered"].strip(),

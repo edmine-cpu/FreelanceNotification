@@ -474,6 +474,24 @@ def parse_budget(raw: str) -> tuple[Decimal | None, str]:
     return amount, currency.upper()
 
 
+MAX_BUDGET_DAYS = 30
+
+
+def budget_quote(project: Project, quote: "PricingQuote") -> dict | None:
+    """A project with no clear task gets a bid without a price, but the form on
+    the site still asks for one. Then it is the client's own budget, and the
+    days that budget buys at the hourly rate. None when no budget is stated."""
+    amount, currency = parse_budget(project.budget)
+    if amount is None or currency not in _STEPS:
+        return None
+    rate = Decimal("1") if currency == "USD" else Decimal(quote.fx_snapshot.get(currency, "0"))
+    if rate <= 0 or quote.hourly_rate_usd <= 0:
+        return None
+    hours = amount / rate / quote.hourly_rate_usd
+    days = min(MAX_BUDGET_DAYS, max(1, int((hours + 7) // 8)))
+    return {"amount": str(amount), "currency": currency, "days": days}
+
+
 def input_fingerprint(project: Project) -> str:
     payload = json.dumps(
         {

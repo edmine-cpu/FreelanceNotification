@@ -83,6 +83,9 @@ def status_tier(tier: str, maybe_note: str | None = None) -> str:
 def quote_summary(result: dict) -> str:
     """"300 USD · 3-4 дн." from the generated bid, for the status line."""
     quote = result.get("quote") or {}
+    budget = result.get("budget_quote")
+    if budget:
+        return html.escape(f"{budget['amount']} {budget['currency']} · {budget['days']} дн. · по бюджету заказчика")
     if not quote.get("amount") or not quote.get("currency"):
         return ""
     bits = [f"{quote['amount']} {quote['currency']}"]
@@ -583,8 +586,9 @@ def format_bulk_confirm(count: int, sent_today: int | None, limit: int) -> str:
     if left == 0:
         lines.append("Лимит на сегодня исчерпан. Поднять его можно в «Автопилот» → «Лимит».")
     else:
-        lines.append("На каждый проект подготовлю отклик и сразу отправлю. Отклик без цены и срока "
-                     "или с незаполненным местом не отправляю: покажу его в итоге.")
+        lines.append("На каждый проект подготовлю отклик и сразу отправлю. Если своей цены нет, ставлю бюджет "
+                     "заказчика. Отклик без цены и бюджета или с незаполненным местом не отправляю: "
+                     "покажу его в итоге.")
     return "\n".join(lines)
 
 

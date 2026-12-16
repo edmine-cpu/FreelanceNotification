@@ -54,6 +54,28 @@ class SendGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raised.exception.reason, "gap")
         self.assertEqual(order_from_bid(URL.format(1), bid()).days, 4)
 
+    def test_bid_without_a_price_takes_the_clients_budget(self):
+        from app.ai.pricing import PricingEngine, budget_quote
+        engine, rates = PricingEngine(Decimal("8")), {"UAH": 40, "EUR": 0.9, "PLN": 4}
+
+        def fallback(budget):
+            item = Project("1", URL.format(1), "Бот", budget, "", "", "", 0)
+            return budget_quote(item, engine.quote(item, "omit", rates))
+        self.assertEqual(fallback("27000 UAH"), {"amount": "27000", "currency": "UAH", "days": 11})
+        self.assertEqual(fallback("350 PLN"), {"amount": "350", "currency": "PLN", "days": 2})
+        self.assertEqual(fallback("40 USD"), {"amount": "40", "currency": "USD", "days": 1})
+        self.assertEqual(fallback("900000 UAH")["days"], 30)
+        for budget in ["", "договорная", "100 XYZ"]:
+            self.assertIsNone(fallback(budget), budget)
+        filled = {**bid("Сделаю бота за неделю.\n\nПишите, обсудим детали", **OMITTED),
+                  "budget_quote": fallback("27000 UAH")}
+        self.assertEqual(bid_gap(filled), "")
+        order = order_from_bid(URL.format(1), filled)
+        self.assertEqual((order.amount, order.currency, order.days), (Decimal("27000"), "UAH", 11))
+        self.assertEqual(order_problem(order), "")
+        self.assertIn("27000 UAH · 11 дн. · по бюджету заказчика", formatting.status_draft(filled))
+        self.assertIn("не указал бюджет", bid_gap({**filled, "budget_quote": None}))
+
     async def test_browser_refuses_an_order_with_a_gap_before_opening_the_site(self):
         good = BidOrder(URL.format(1), TEXT, Decimal("300"), "USD", 4)
         self.assertEqual(order_problem(good), "")
@@ -94,7 +116,7 @@ class BulkRunTests(unittest.IsolatedAsyncioTestCase):
         self.ai_store.mark_bid_sent.assert_called_once_with(AI_OWNER_ID, "1")
         self.assertIn("Отправлено: <b>1</b>", summary)
         self.assertIn("Нужен ты: <b>2</b>", summary)
-        self.assertIn("нет цены и срока", summary)
+        self.assertIn("заказчик не указал бюджет", summary)
         self.assertIn("Не получилось: <b>1</b>", summary)
         self.assertIn("Отклик уже был: 1", summary)
         self.assertIn("Проект &lt;2&gt;", summary)
