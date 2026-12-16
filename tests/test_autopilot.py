@@ -219,6 +219,40 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("с телефона", alert["text"])
         self.assertEqual(self.buttons(alert["reply_markup"])[:2], ["ap:remote", "ap:unblock"])
 
+    async def test_site_limit_queues_the_bid_and_is_announced_once(self):
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError(
+            "site_limit", "Freelancehunt не принимает больше ставок: лимит (20 в сутки).", 4_000_000_000)))
+        bot, generator = await self.run_project({}, bidder)
+        self.assertIn("Лимит ставок Freelancehunt", bot.send_message.await_args_list[1].kwargs["text"])
+        self.assertIn("В очереди", bot.edit_message_text.await_args.kwargs["text"])
+        self.assertEqual([i["id"] for i in self.prefs["autopilot_queue"]], ["1"])
+        self.assertNotIn("autopilot_blocked", self.prefs)
+        bot, _ = await self.run_project(self.prefs, bidder)
+        self.assertEqual(bot.send_message.await_count, 1)
+
+    async def test_queue_waits_for_the_cap_and_goes_out_after_it(self):
+        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "at": 2_000_000_000}]}
+
+        async def update(**values):
+            self.prefs.update(values)
+
+        store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
+        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=4_000_000_000),
+                      sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
+        generator = Mock(store=Mock())
+        notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
+                                bid_generator=generator, user_id=AI_OWNER_ID, bidder=bidder)
+        with patch("app.telegram.bid_queue.send_queue", AsyncMock()) as send:
+            await notifier.send_queue()
+            send.assert_not_called()
+            bidder.site_limit_until.return_value = 0
+            await notifier.send_queue()
+            await asyncio.sleep(0)
+            send.assert_awaited_once()
+            self.prefs["autopilot_blocked"] = "session"
+            await notifier.send_queue()
+            send.assert_called_once()
+
     async def test_daily_limit_is_announced_once_a_day(self):
         bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("limit", "Достигнут дневной лимит.")))
         bot, _ = await self.run_project({"autopilot_limit": 5}, bidder)

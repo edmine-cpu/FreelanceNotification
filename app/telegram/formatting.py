@@ -259,9 +259,16 @@ def resume_failed(problem: str, *, timed_out: bool = False) -> str:
             "Открой браузер ещё раз. Очередь откликов сохранена.")
 
 
+def site_limit_alert(cause: str) -> str:
+    return ("⏳ <b>Лимит ставок Freelancehunt</b>\n"
+            f"{html.escape(cause)}\n\n"
+            "Готовые отклики складываю в очередь и отправлю сам, когда лимит снимется.")
+
+
 def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, stopped: str,
-                left: int, timed_out: bool = False) -> str:
-    lines = ["✅ <b>Вход работает, автопилот снова отправляет</b>"]
+                left: int, timed_out: bool = False, resumed: bool = True) -> str:
+    lines = ["✅ <b>Вход работает, автопилот снова отправляет</b>" if resumed
+             else "📤 <b>Отправил отклики из очереди</b>"]
     if timed_out:
         lines.append("Браузер закрылся по времени, проверку ты уже прошёл.")
     if sent or failed or skipped or left:
@@ -273,7 +280,7 @@ def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, s
     if stopped:
         lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
         if left:
-            lines.append(f"Остались черновиками с кнопкой отправки: {left}")
+            lines.append(f"Остались в очереди: {left}. Отправлю сам, когда лимит снимется.")
     return "\n".join(lines)
 
 
@@ -353,6 +360,8 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
     elif (sent_today is not None and sent_today >= pilot.daily_limit
           and pilot.effective_mode == autopilot.MODE_AUTO):
         warnings.append("⚠️ Лимит на сегодня исчерпан. Дальше готовлю черновики.")
+    elif pilot.queued and pilot.effective_mode == autopilot.MODE_AUTO:
+        warnings.append(f"⏳ В очереди откликов: {pilot.queued}. Отправлю сам, когда Freelancehunt снова примет ставки.")
     if warnings:
         lines += ["", *warnings]
     return "\n".join(lines)
@@ -652,6 +661,8 @@ def bulk_stop_reason(exc: Exception) -> str:
     """Why the whole pass ends, not just one bid."""
     if getattr(exc, "reason", "") == "limit":
         return "дневной лимит откликов исчерпан. Поднять его можно в «Автопилот» → «Лимит»."
+    if getattr(exc, "reason", "") == "site_limit":
+        return str(exc)
     return f"{exc} Пройди проверку («Автопилот» → «📱 Открыть браузер») и запусти ещё раз."
 
 

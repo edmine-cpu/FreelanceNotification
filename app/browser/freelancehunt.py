@@ -21,8 +21,10 @@ import tempfile
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.ai.pricing import _STEPS, round_up
 
@@ -63,11 +65,46 @@ _REMOTE_BUSY = "Сейчас открыт браузер для проверки
 
 
 class BidSubmitError(Exception):
-    """reason: session, unavailable, rejected, currency, limit, gap or failed."""
+    """reason: session, unavailable, rejected, currency, limit, site_limit, gap or failed.
+    until: for site_limit, when Freelancehunt takes bids again (Unix time)."""
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str, until: float = 0) -> None:
         super().__init__(message)
         self.reason = reason
+        self.until = until
+
+
+_MONTHS = {name: number for number, name in enumerate(
+    ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+     "октября", "ноября", "декабря"), start=1)}
+_SITE_LIMIT_RE = re.compile(r"(?i)достигнут лимит")
+_SITE_LIMIT_COUNT_RE = re.compile(r"(\d+)\s+став")
+_SITE_LIMIT_WHEN_RE = re.compile(r"(?i)после\s+(\d{1,2})\s+([а-яё]+),?\s+(\d{1,2}):(\d{2})")
+_SITE_TZ = ZoneInfo("Europe/Kyiv")
+
+
+def site_limit(text: str, now: float | None = None) -> BidSubmitError | None:
+    """Freelancehunt's own cap on bids per 24 hours, as the project page says it:
+    "Достигнут лимит: 20 ставок в сутки. Добавить новую можно после 17 декабря, 18:11"."""
+    if not _SITE_LIMIT_RE.search(text):
+        return None
+    now = time.time() if now is None else now
+    count = _SITE_LIMIT_COUNT_RE.search(text)
+    when = _SITE_LIMIT_WHEN_RE.search(text)
+    until, after = now + 3600, ""  # an unreadable date: look again in an hour
+    if when and when.group(2).lower() in _MONTHS:
+        day, month = int(when.group(1)), _MONTHS[when.group(2).lower()]
+        hour, minute = int(when.group(3)), int(when.group(4))
+        year = datetime.fromtimestamp(now, _SITE_TZ).year
+        try:
+            moment = datetime(year, month, day, hour, minute, tzinfo=_SITE_TZ).timestamp()
+            if moment < now - 180 * 86400:  # "after 2 January" seen on 31 December
+                moment = datetime(year + 1, month, day, hour, minute, tzinfo=_SITE_TZ).timestamp()
+            until, after = moment + 60, f" Новые можно после {day} {when.group(2).lower()}, {hour:02d}:{minute:02d}."
+        except ValueError:
+            pass
+    cap = f" ({count.group(1)} в сутки)" if count else ""
+    return BidSubmitError("site_limit", f"Freelancehunt не принимает больше ставок: лимит{cap}.{after}", until)
 
 
 @dataclass(frozen=True)
@@ -197,6 +234,9 @@ class BrowserBidder:
         self._counter = self._profile.parent / f"{self._profile.name}.sent.json"
         self._sent: dict[str, int] = self._load_sent()
         self._remote: _Remote | None = None
+        # Freelancehunt's own daily cap: no browser start until it lifts.
+        self._site_file = self._profile.parent / f"{self._profile.name}.limit.json"
+        self._site_until, self._site_message = self._load_site_limit()
 
     def signed_in(self) -> bool:
         return (self._profile / "Default" / "Cookies").exists()
@@ -211,6 +251,24 @@ class BrowserBidder:
     def manual_today(self) -> int:
         """How many of today's bids the owner sent with a button, not the autopilot."""
         return self._sent.get(time.strftime("%Y-%m-%d") + _MANUAL, 0)
+
+    def site_limit_until(self) -> float:
+        """When Freelancehunt's own daily cap lifts; 0 or the past when it does not hold."""
+        return self._site_until
+
+    def _load_site_limit(self) -> tuple[float, str]:
+        try:
+            data = json.loads(self._site_file.read_text(encoding="utf-8"))
+            return float(data["until"]), str(data["message"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0.0, ""
+
+    def _remember_site_limit(self, exc: BidSubmitError) -> None:
+        self._site_until, self._site_message = exc.until, str(exc)
+        try:
+            self._site_file.write_text(json.dumps({"until": exc.until, "message": str(exc)}), encoding="utf-8")
+        except OSError:
+            log.warning("could not save the site limit to %s", self._site_file)
 
     def _load_sent(self) -> dict[str, int]:
         try:
@@ -241,10 +299,17 @@ class BrowserBidder:
                 raise BidSubmitError("limit", f"Достигнут дневной лимит автооткликов ({limit}).")
             if self._remote is not None:
                 raise BidSubmitError("session", _REMOTE_BUSY)
+            if dry_run_screenshot is None and time.time() < self._site_until:
+                raise BidSubmitError("site_limit", self._site_message, self._site_until)
             if not self.signed_in():
                 raise BidSubmitError("session", "Браузер ещё не вошёл в Freelancehunt.")
-            async with self._virtual_display() as display:
-                await self._run(order, display, dry_run_screenshot)
+            try:
+                async with self._virtual_display() as display:
+                    await self._run(order, display, dry_run_screenshot)
+            except BidSubmitError as exc:
+                if exc.reason == "site_limit":
+                    self._remember_site_limit(exc)
+                raise
             if dry_run_screenshot is None:
                 self._sent = {day: self._sent.get(day, 0) + 1,
                               day + _MANUAL: self._sent.get(day + _MANUAL, 0) + int(manual)}
@@ -414,8 +479,20 @@ class BrowserBidder:
             "s => { const r = document.querySelector(s).getBoundingClientRect();"
             " return r.left >= 0 && r.right <= window.innerWidth + 1 }", arg=BID_FORM, timeout=10_000)
 
+    async def _site_limit(self, page) -> BidSubmitError | None:
+        notice = page.get_by_text(_SITE_LIMIT_RE).first
+        try:
+            if not await notice.count():
+                return None
+            return site_limit(await notice.inner_text())
+        except Exception:
+            return None
+
     async def _fill_and_send(self, page, order: BidOrder, dry_run_screenshot: Path | None) -> None:
         form = await self._open(page, order.url)
+        limit = await self._site_limit(page)
+        if limit is not None and dry_run_screenshot is None:
+            raise limit
         if form is None:
             raise BidSubmitError("unavailable", "На странице нет формы ставки: проект закрыт или ставка уже есть.")
         currency = (await form.locator("label:has(input[name=amount]) .input-append").inner_text()).strip().upper()

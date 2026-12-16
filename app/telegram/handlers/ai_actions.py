@@ -582,7 +582,7 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                     await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit,
                                         manual=True)
                 except BidSubmitError as exc:
-                    if exc.reason in {"limit", "session"}:
+                    if exc.reason in {"limit", "site_limit", "session"}:
                         stopped = formatting.bulk_stop_reason(exc)
                         break
                     failed.append((project, formatting.submit_error(exc)))

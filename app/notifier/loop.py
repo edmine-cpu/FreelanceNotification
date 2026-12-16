@@ -336,6 +336,10 @@ class NotifierLoop:
                     if exc.reason == "session":
                         note = await self._wait_for_check(project, result, message_id)
                         await self._stop_autopilot(str(exc))
+                    elif exc.reason == "site_limit":
+                        await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")), message_id)
+                        note = "Не отправил: лимит ставок Freelancehunt. В очереди, отправлю сам, когда он снимется."
+                        await self._site_limit_reached(exc)
                     elif exc.reason == "limit":
                         note = "Не отправил: лимит на сегодня исчерпан."
                         await self._limit_reached(pilot)
@@ -392,6 +396,38 @@ class NotifierLoop:
             text=formatting.autopilot_blocked_alert(cause, remote=bool(getattr(self._settings, "fh_remote_url", ""))),
             reply_markup=keyboards.autopilot_blocked_keyboard(
                 remote=bool(getattr(self._settings, "fh_remote_url", ""))))
+
+    async def _site_limit_reached(self, exc: BidSubmitError) -> None:
+        """Freelancehunt's own daily cap: say so once for each time it holds."""
+        prefs = await self._store.prefs()
+        if prefs.get("site_limit_alert") == int(exc.until):
+            return
+        await self._store.update_prefs(site_limit_alert=int(exc.until))
+        await self._bot.send_message(chat_id=self._settings.telegram_chat_id,
+                                     text=formatting.site_limit_alert(str(exc)),
+                                     reply_markup=keyboards.hide_keyboard())
+
+    async def send_queue(self) -> None:
+        """Bids that waited for Freelancehunt's cap or the bot's daily limit go
+        out once both allow it. The sign-in block is lifted by the owner instead."""
+        bidder = self._bidder
+        if bidder is None or self._user_id is None or bid_queue.busy(self._user_id):
+            return
+        if bidder.remote_password() is not None or time.time() < bidder.site_limit_until():
+            return
+        prefs = await self._store.prefs()
+        if not prefs.get(bid_queue.QUEUE_KEY) or prefs.get("autopilot_blocked"):
+            return
+        pilot = await self._autopilot()
+        if pilot.effective_mode != autopilot.MODE_AUTO or pilot.paused() or bidder.sent_today() >= pilot.daily_limit:
+            return
+        generator = self._bid_generator or (self._bid_generator_factory() if self._bid_generator_factory else None)
+        if generator is None:
+            return
+        # In the background: one browser run per bid must not hold up the notifications.
+        bid_queue.start(bid_queue.send_queue(self._bot, self._settings.telegram_chat_id, user_id=self._user_id,
+                                             store=self._store, settings=self._settings, bidder=bidder,
+                                             ai_store=generator.store, source=self._source))
 
     async def _limit_reached(self, pilot: autopilot.Autopilot | None) -> None:
         """Tell the owner once a day that the daily limit is used up."""

@@ -1,6 +1,7 @@
 """Bids the autopilot could not send because Freelancehunt asked for the
-Cloudflare check or a new sign-in. They wait in the owner's preferences and go
-out as soon as the browser works again (resume)."""
+Cloudflare check or a new sign-in, or reached its own daily cap on bids. They
+wait in the owner's preferences and go out as soon as the browser works again
+(resume) or the cap lifts (send_queue)."""
 
 import asyncio
 import logging
@@ -93,8 +94,23 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         _RUNNING.discard(user_id)
 
 
+async def send_queue(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None) -> None:
+    """Send the queue without a sign-in check: after a cap, not a block."""
+    if user_id in _RUNNING:
+        return
+    _RUNNING.add(user_id)
+    try:
+        await _say(bot, chat_id, *await _drain(bot, chat_id, user_id=user_id, store=store, settings=settings,
+                                               bidder=bidder, ai_store=ai_store, source=source, timed_out=False,
+                                               resumed=False))
+    except Exception:
+        log.exception("sending the bid queue failed")
+    finally:
+        _RUNNING.discard(user_id)
+
+
 async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source,
-                 timed_out: bool) -> tuple[str, object]:
+                 timed_out: bool, resumed: bool = True) -> tuple[str, object]:
     """Send the queued bids one by one; the report and its buttons."""
     queue = _items(await store.prefs())
     pilot = await autopilot.load(store, settings, bidder)
@@ -116,11 +132,11 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         try:
             await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
         except BidSubmitError as exc:
-            if exc.reason in {"limit", "session"}:
+            if exc.reason in {"limit", "site_limit", "session"}:
                 stopped = formatting.bulk_stop_reason(exc) if exc.reason == "limit" else str(exc)
+                # The rest waits: for the next check, or for the cap to lift.
+                keep = queue[number:]
                 if exc.reason == "session":
-                    # Still blocked: the rest waits for the next check.
-                    keep = queue[number:]
                     await store.update_prefs(autopilot_blocked="session")
                 break
             reason = formatting.submit_error(exc)
@@ -135,12 +151,11 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         sent += 1
         await render(bot, chat_id, item.get("msg"), views.sent_view(project, result, tz, auto=True), fallback=False)
     await store.update_prefs(**{QUEUE_KEY: keep or None})
-    if keep:
+    if keep and (await store.prefs()).get("autopilot_blocked"):
         return (formatting.resume_failed(stopped) + f"\nИз очереди успел отправить: {sent}.",
                 keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
-    left = len(queue) - sent - skipped - len(failed)
-    return (formatting.resume_done(sent=sent, failed=failed, skipped=skipped, stopped=stopped, left=left,
-                                   timed_out=timed_out), keyboards.hide_keyboard())
+    return (formatting.resume_done(sent=sent, failed=failed, skipped=skipped, stopped=stopped, left=len(keep),
+                                   timed_out=timed_out, resumed=resumed), keyboards.hide_keyboard())
 
 
 async def _say(bot, chat_id, text: str, markup) -> None:

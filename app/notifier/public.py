@@ -125,6 +125,7 @@ class PublicNotifier:
                         bidder=self._bidder if owner else None,
                     )
                     await notifier._tick(selected, successful_skills & categories.keys())
+                    await notifier.send_queue()
                 except Exception:
                     # One invalid profile or failed recipient cannot stop other
                     # subscribers, and that user's watermark remains retryable.

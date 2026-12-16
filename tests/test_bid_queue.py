@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.ai.policy import AI_OWNER_ID
-from app.browser import BidSubmitError, BrowserBidder, remote_link
+from app.browser import BidSubmitError, BrowserBidder, remote_link, site_limit
 from app.browser.freelancehunt import BidOrder
 from app.projects import Project
 from app.telegram import bid_queue
@@ -95,18 +95,71 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.data["autopilot_blocked"], "session")
         self.assertIn("успел отправить: 1", text)
 
-    async def test_limit_stops_and_clears_the_queue(self):
+    async def test_a_limit_keeps_the_rest_for_later(self):
         bidder = Mock(close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
-                      submit=AsyncMock(side_effect=BidSubmitError("limit", "Лимит.")))
-        text = await self.resume({"autopilot_queue": self.queue("1", "2")}, bidder)
+                      submit=AsyncMock(side_effect=[None, BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)]))
+        text = await self.resume({"autopilot_queue": self.queue("1", "2", "3")}, bidder)
+        self.assertEqual([i["id"] for i in self.store.data["autopilot_queue"]], ["2", "3"])
+        self.assertNotIn("autopilot_blocked", self.store.data)
+        self.assertIn("Остались в очереди: 2", text)
+
+    async def test_send_queue_reports_without_a_sign_in_check(self):
+        self.store = Store({"autopilot_queue": self.queue("1")})
+        bot = AsyncMock()
+        bidder = Mock(check_session=AsyncMock(), submit=AsyncMock())
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+            await bid_queue.send_queue(bot, 1, user_id=AI_OWNER_ID, store=self.store,
+                                       settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store)
+        bidder.check_session.assert_not_awaited()
+        bidder.submit.assert_awaited_once()
         self.assertNotIn("autopilot_queue", self.store.data)
-        self.assertIn("Остались черновиками с кнопкой отправки: 2", text)
+        self.assertIn("Отправил отклики из очереди", bot.send_message.await_args.kwargs["text"])
 
     async def test_enqueue_keeps_one_entry_per_project(self):
         store = Store({})
         await bid_queue.enqueue(store, "1", "v1", 5)
         await bid_queue.enqueue(store, "1", "v2", 6)
         self.assertEqual([(i["id"], i["v"], i["msg"]) for i in store.data["autopilot_queue"]], [("1", "v2", 6)])
+
+
+class SiteLimitTests(unittest.IsolatedAsyncioTestCase):
+    NOTICE = "Достигнут лимит: 20 ставок в сутки. Добавить новую можно после 17 декабря, 18:11."
+
+    def test_the_notice_gives_the_time_in_kyiv(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        kyiv = ZoneInfo("Europe/Kyiv")
+        now = datetime(2026, 12, 16, 21, 40, tzinfo=kyiv).timestamp()
+        exc = site_limit(self.NOTICE, now)
+        self.assertEqual(exc.reason, "site_limit")
+        self.assertEqual(datetime.fromtimestamp(exc.until, kyiv), datetime(2026, 12, 17, 18, 12, tzinfo=kyiv))
+        self.assertIn("после 17 декабря, 18:11", str(exc))
+        new_year = site_limit("Достигнут лимит. Добавить новую можно после 1 января, 09:05",
+                              datetime(2026, 12, 31, 22, 0, tzinfo=kyiv).timestamp())
+        self.assertEqual(datetime.fromtimestamp(new_year.until, kyiv).year, 2027)
+        self.assertIsNone(site_limit("Сделать ставку", now))
+        self.assertAlmostEqual(site_limit("Достигнут лимит", now).until, now + 3600)
+
+    async def test_the_cap_is_remembered_across_a_restart(self):
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            (profile / "Default").mkdir(parents=True)
+            (profile / "Default" / "Cookies").write_text("x")
+            order = BidOrder(URL.format(1), "Здравствуйте. Сделаю бота за неделю.", Decimal("300"), "USD", 4)
+            limit = site_limit(self.NOTICE.replace("17 декабря", "17 декабря"), now=1)
+            limit.until = 4_000_000_000
+            with patch.object(BrowserBidder, "_run", AsyncMock(side_effect=limit)), \
+                    patch.dict("os.environ", {"DISPLAY": ":1"}):
+                with self.assertRaises(BidSubmitError):
+                    await BrowserBidder(profile).submit(order)
+            restarted = BrowserBidder(profile)
+            self.assertEqual(restarted.site_limit_until(), 4_000_000_000)
+            with patch.object(BrowserBidder, "_run", AsyncMock()) as run:
+                with self.assertRaises(BidSubmitError) as caught:
+                    await restarted.submit(order)
+            run.assert_not_awaited()
+            self.assertEqual(caught.exception.reason, "site_limit")
 
 
 class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
