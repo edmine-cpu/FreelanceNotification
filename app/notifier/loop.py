@@ -335,7 +335,7 @@ class NotifierLoop:
                 except BidSubmitError as exc:
                     if exc.reason == "session":
                         note = "Не отправил: нужен вход в Freelancehunt."
-                        await self._stop_autopilot()
+                        await self._stop_autopilot(str(exc))
                     elif exc.reason == "limit":
                         note = "Не отправил: лимит на сегодня исчерпан."
                         await self._limit_reached(pilot)
@@ -372,7 +372,7 @@ class NotifierLoop:
         except Exception:
             log.warning("could not tell the owner about project message %s", message_id)
 
-    async def _stop_autopilot(self) -> None:
+    async def _stop_autopilot(self, cause: str) -> None:
         """Freelancehunt asked to sign in again: stop sending and say so once,
         instead of failing on every following project."""
         prefs = await self._store.prefs()
@@ -380,7 +380,7 @@ class NotifierLoop:
             return
         await self._store.update_prefs(autopilot_blocked="session")
         await self._bot.send_message(
-            chat_id=self._settings.telegram_chat_id, text=formatting.AUTOPILOT_BLOCKED_ALERT,
+            chat_id=self._settings.telegram_chat_id, text=formatting.autopilot_blocked_alert(cause),
             reply_markup=keyboards.autopilot_blocked_keyboard())
 
     async def _limit_reached(self, pilot: autopilot.Autopilot | None) -> None:

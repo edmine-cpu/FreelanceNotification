@@ -77,6 +77,16 @@ def sent_today(bidder) -> int | None:
         return None
 
 
+def manual_today(bidder) -> int | None:
+    """How many of today's bids the owner sent with a button; None when unknown."""
+    if bidder is None:
+        return None
+    try:
+        return int(bidder.manual_today())
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 async def edit(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None,
                *, parse_mode: str | None = "HTML") -> bool:
     """Redraw the message the button belongs to."""
@@ -142,6 +152,7 @@ async def main_view(settings: Settings, store: StateStore, bidder, user_id: int,
         muted=len(await store.muted_skill_ids() & watched),
         pilot=await autopilot.load(store, settings, bidder) if owner else None,
         sent_today=sent_today(bidder) if owner else None,
+        manual_today=manual_today(bidder) if owner else None,
         todo=todo_count(user_id) if owner else None,
         balance=balance_info(prefs, ai_store) if owner and settings.ai_active else None,
     )

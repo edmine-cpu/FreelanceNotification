@@ -219,11 +219,11 @@ NEEDS_YOU_GAP = "✍️ Этот отклик сам отправить не м�
 NEEDS_YOU_SEND = "⚠️ Отклик не отправился. Причина и кнопка повтора в сообщении выше."
 NEEDS_YOU_PREPARE = "⚠️ Не получилось подготовить отклик на этот проект. Повторить можно кнопкой в сообщении выше."
 
-AUTOPILOT_BLOCKED_ALERT = (
-    "⚠️ <b>Автопилот остановлен</b>\n"
-    "Freelancehunt просит войти заново, отправить отклик не получилось. Пока готовлю черновики.\n\n"
-    "Войди в аккаунт в браузере на сервере и нажми кнопку ниже."
-)
+def autopilot_blocked_alert(cause: str) -> str:
+    """cause: what the browser met, e.g. the Cloudflare check or an expired session."""
+    return ("⚠️ <b>Автопилот остановлен</b>\n"
+            f"{html.escape(cause)} Отправить отклик не получилось, пока готовлю черновики.\n\n"
+            "Открой браузер на сервере, пройди проверку или войди в аккаунт и нажми кнопку ниже.")
 
 
 def autopilot_limit_alert(limit: int) -> str:
@@ -257,8 +257,8 @@ def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str
 
 def format_main(*, categories: int, muted: int, active: bool, pause_until: float | None = None,
                 pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
-                todo: int | None = None, ai_on: bool = True, now: float | None = None,
-                balance: dict | None = None) -> str:
+                manual_today: int | None = None, todo: int | None = None, ai_on: bool = True,
+                now: float | None = None, balance: dict | None = None) -> str:
     """pilot is None for a subscriber: the screen then has no bid lines."""
     now = time.time() if now is None else now
     if not active:
@@ -278,6 +278,9 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
     lines.append(f"⚡ Автопилот: <b>{autopilot_state(pilot, now)}</b>")
     if sent_today is not None:
         lines.append(f"📨 Сегодня отправлено: <b>{sent_today} из {pilot.daily_limit}</b>")
+        if manual_today is not None and sent_today:
+            by_hand = min(manual_today, sent_today)
+            lines.append(f"      автопилот сам: <b>{sent_today - by_hand}</b> · по кнопке: <b>{by_hand}</b>")
     if todo is not None:
         lines.append(f"🎯 Без отклика: <b>{todo}</b>")
     if balance is not None:

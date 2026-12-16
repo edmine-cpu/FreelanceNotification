@@ -43,6 +43,8 @@ _REFUSAL_RE = re.compile(
     r"|as an ai|i (?:can(?:no|')t|won't|will not)\s+(?:help|assist|write|do)|i'm sorry, but)"
 )
 _CHALLENGE_TITLES = ("один момент", "just a moment", "attention required")
+# Key suffix in the daily counter file for bids sent with a button.
+_MANUAL = ":manual"
 
 
 class BidSubmitError(Exception):
@@ -147,6 +149,10 @@ class BrowserBidder:
     def sent_today(self) -> int:
         return self._sent.get(time.strftime("%Y-%m-%d"), 0)
 
+    def manual_today(self) -> int:
+        """How many of today's bids the owner sent with a button, not the autopilot."""
+        return self._sent.get(time.strftime("%Y-%m-%d") + _MANUAL, 0)
+
     def _load_sent(self) -> dict[str, int]:
         try:
             data = json.loads(self._counter.read_text(encoding="utf-8"))
@@ -161,10 +167,11 @@ class BrowserBidder:
             log.warning("could not save the daily bid counter to %s", self._counter)
 
     async def submit(self, order: BidOrder, *, dry_run_screenshot: Path | None = None,
-                     daily_limit: int | None = None) -> None:
+                     daily_limit: int | None = None, manual: bool = False) -> None:
         """Fill in and send the bid form. With dry_run_screenshot the form is
         filled and photographed, but not sent. daily_limit overrides the
-        default cap for this call (the owner's own setting from the bot)."""
+        default cap for this call (the owner's own setting from the bot).
+        manual: the owner pressed a button; counted apart, inside the same limit."""
         limit = self._daily_limit if daily_limit is None else daily_limit
         problem = order_problem(order)
         if problem:
@@ -178,7 +185,8 @@ class BrowserBidder:
             async with self._virtual_display() as display:
                 await self._run(order, display, dry_run_screenshot)
             if dry_run_screenshot is None:
-                self._sent = {day: self._sent.get(day, 0) + 1}
+                self._sent = {day: self._sent.get(day, 0) + 1,
+                              day + _MANUAL: self._sent.get(day + _MANUAL, 0) + int(manual)}
                 self._save_sent()
 
     @contextlib.asynccontextmanager

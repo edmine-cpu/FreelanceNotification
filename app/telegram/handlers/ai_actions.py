@@ -154,7 +154,7 @@ async def _submit(bot, bidder, store: StateStore, settings: Settings, ai_store: 
     """Post a complete bid through the browser and show the outcome in the message."""
     pilot = await autopilot.load(store, settings, bidder)
     try:
-        await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
+        await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit, manual=True)
     except BidSubmitError as exc:
         await render(bot, user_id, target, views.send_failed_view(project, result, formatting.submit_error(exc)))
         return
@@ -579,7 +579,8 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                     continue
                 pilot = await autopilot.load(store, settings, bidder)
                 try:
-                    await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
+                    await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit,
+                                        manual=True)
                 except BidSubmitError as exc:
                     if exc.reason in {"limit", "session"}:
                         stopped = formatting.bulk_stop_reason(exc)

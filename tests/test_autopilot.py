@@ -179,6 +179,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.prefs["autopilot_blocked"], "session")
         alert = bot.send_message.await_args_list[1].kwargs
         self.assertIn("Автопилот остановлен", alert["text"])
+        self.assertIn("Сессия Freelancehunt истекла.", alert["text"])
         self.assertIn("ap:unblock", self.buttons(alert["reply_markup"]))
         draft = bot.edit_message_text.await_args.kwargs
         self.assertIn("нужен вход", draft["text"])
@@ -188,6 +189,15 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bidder.submit.await_count, 1)
         self.assertEqual(bot.send_message.await_count, 1)
         self.assertIn("нужен вход", bot.edit_message_text.await_args.kwargs["text"])
+
+    async def test_cloudflare_check_is_named_in_the_alert(self):
+        bidder = Mock(submit=AsyncMock(
+            side_effect=BidSubmitError("session", "Freelancehunt показал проверку Cloudflare.")))
+        bot, generator = await self.run_project({}, bidder)
+        self.assertEqual(self.prefs["autopilot_blocked"], "session")
+        alert = bot.send_message.await_args_list[1].kwargs
+        self.assertIn("проверку Cloudflare", alert["text"])
+        self.assertIn("пройди проверку", alert["text"])
 
     async def test_daily_limit_is_announced_once_a_day(self):
         bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("limit", "Достигнут дневной лимит.")))
@@ -250,6 +260,28 @@ class DailyCounterTests(unittest.IsolatedAsyncioTestCase):
             await submit(restarted, daily_limit=3)
             self.assertEqual(restarted.sent_today(), 3)
 
+    async def test_button_sends_are_counted_apart_inside_the_daily_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            (profile / "Default").mkdir(parents=True)
+            (profile / "Default" / "Cookies").write_text("x")
+            order = BidOrder(URL, "Здравствуйте! Сделаю бота за четыре дня.", Decimal("300"), "USD", 4)
+            bidder = BrowserBidder(profile, daily_limit=20)
+            with patch.object(BrowserBidder, "_run", AsyncMock()), patch.dict("os.environ", {"DISPLAY": ":1"}):
+                await bidder.submit(order)
+                await bidder.submit(order, manual=True)
+                await bidder.submit(order)
+            restarted = BrowserBidder(profile, daily_limit=20)
+            self.assertEqual((restarted.sent_today(), restarted.manual_today()), (3, 1))
+
+    def test_main_screen_splits_today_into_autopilot_and_button(self):
+        from app.telegram import formatting
+        pilot = autopilot.resolve({}, default_limit=20, can_submit=True)
+        text = formatting.format_main(categories=2, muted=0, active=True, pilot=pilot, sent_today=7, manual_today=3)
+        self.assertIn("Сегодня отправлено: <b>7 из 20</b>", text)
+        self.assertIn("автопилот сам: <b>4</b> · по кнопке: <b>3</b>", text)
+        quiet = formatting.format_main(categories=2, muted=0, active=True, pilot=pilot, sent_today=0, manual_today=0)
+        self.assertNotIn("по кнопке", quiet)
 
 
 if __name__ == "__main__":

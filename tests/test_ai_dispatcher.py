@@ -143,7 +143,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sent.__api_method__, sent.message_id), ("editMessageText", 300))
         self.assertIn("✅ <b>Отклик отправлен</b>", sent.text)
         self.assertIn("<pre>Вариант 1", sent.text)
-        self.assertEqual(bidder.submit.await_args.kwargs, {"daily_limit": 20})
+        self.assertEqual(bidder.submit.await_args.kwargs, {"daily_limit": 20, "manual": True})
         await self.feed(callback=place)
         bidder.submit.assert_awaited_once()
         await self.feed(callback="show:42")
