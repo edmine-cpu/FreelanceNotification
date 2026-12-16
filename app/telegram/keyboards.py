@@ -16,6 +16,10 @@ CALLBACK_RETRY_AI_PREFIX = "ai_retry:"
 CALLBACK_AI_USAGE = "ai_usage"
 CALLBACK_BID_SENT_PREFIX = "sent:"
 CALLBACK_PLACE_PREFIX = "place:"
+# Owner list: matching ("core") projects without a bid yet.
+CALLBACK_TODO_PREFIX = "todo:"
+# Generate a bid and post it right away when it has no gaps.
+CALLBACK_GEN_PLACE_PREFIX = "genplace:"
 CALLBACK_SETTINGS = "settings"
 CALLBACK_ADD_CATEGORY = "settings:add_category"
 CALLBACK_CATEGORY_NAMES = "settings:category_names"
@@ -50,7 +54,7 @@ def raw_callback(skill_id: int, page: int) -> str:
     return f"{CALLBACK_RAW_PREFIX}{skill_id}:{page}"
 
 
-def start_menu_keyboard(categories: list[Category]) -> InlineKeyboardMarkup:
+def start_menu_keyboard(categories: list[Category], *, ai_enabled: bool = False) -> InlineKeyboardMarkup:
     # Per category, two buttons in one row: 📂 = filtered (passed the primary
     # check, from cache), 🔴 = unfiltered (live fetch, everything).
     rows: list[list[InlineKeyboardButton]] = [
@@ -66,6 +70,8 @@ def start_menu_keyboard(categories: list[Category]) -> InlineKeyboardMarkup:
         ]
         for category in categories
     ]
+    if ai_enabled:
+        rows.append([InlineKeyboardButton(text="🎯 Не сделан отклик", callback_data=f"{CALLBACK_TODO_PREFIX}0")])
     rows.append(
         [InlineKeyboardButton(text="📋 Все", callback_data=list_callback(LIST_FILTER_ALL, 0))]
     )
@@ -192,6 +198,7 @@ def projects_page_keyboard(
     page_size: int,
     filter_key: str,
     raw: bool = False,
+    nav_prefix: str | None = None,
 ) -> InlineKeyboardMarkup:
     total = len(projects)
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -206,6 +213,8 @@ def projects_page_keyboard(
 
     # In raw mode filter_key is the skill_id; navigation re-enters the live view.
     def nav(target_page: int) -> str:
+        if nav_prefix:
+            return f"{nav_prefix}{target_page}"
         return raw_callback(int(filter_key), target_page) if raw else list_callback(filter_key, target_page)
 
     prev_cb = nav(page - 1) if page > 0 else CALLBACK_NOOP
@@ -233,16 +242,24 @@ def project_detail_keyboard(project: Project, *, ai_enabled: bool = False,
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔗 Открыть проект", url=project.url)],
-            *([[InlineKeyboardButton(text="Сгенерировать ставку", callback_data=f"{CALLBACK_GEN_PREFIX}{project.id}")]] if generate else []),
+            *(_generate_rows(project.id) if generate else []),
             [InlineKeyboardButton(text=HIDE_BUTTON_TEXT, callback_data=CALLBACK_HIDE)],
         ]
     )
 
 
+def _generate_rows(project_id: str) -> list[list[InlineKeyboardButton]]:
+    return [
+        [InlineKeyboardButton(text="Сгенерировать ставку", callback_data=f"{CALLBACK_GEN_PREFIX}{project_id}")],
+        [InlineKeyboardButton(text="⚡ Сгенерировать и оставить отклик",
+                              callback_data=f"{CALLBACK_GEN_PLACE_PREFIX}{project_id}")],
+    ]
+
+
 def notification_keyboard(project_id: str, *, ai_enabled: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            *([[InlineKeyboardButton(text="Сгенерировать ставку", callback_data=f"{CALLBACK_GEN_PREFIX}{project_id}")]] if ai_enabled else []),
+            *(_generate_rows(project_id) if ai_enabled else []),
             [InlineKeyboardButton(text=HIDE_BUTTON_TEXT, callback_data=CALLBACK_HIDE)],
         ]
     )

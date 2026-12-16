@@ -95,6 +95,13 @@ class PublicNotifier:
             return
         projects = await self._source.fetch_projects()
         successful_skills = set(self._source.successful_skill_ids)
+        # Projects with the maximum number of bids take no more: never notify
+        # about them and drop them from every list.
+        full = {project.id for project in projects if project.bids_full}
+        projects = [project for project in projects if not project.bids_full]
+        if full:
+            for user in users:
+                await user.store.remove_projects(full)
 
         async def deliver(user: UserContext, settings: Settings) -> None:
             async with self._slots:

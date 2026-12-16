@@ -1,5 +1,8 @@
 from dataclasses import dataclass, asdict
 
+# Freelancehunt stops accepting bids on a project once it has this many.
+MAX_BIDS = 200
+
 
 @dataclass(frozen=True)
 class Project:
@@ -15,6 +18,11 @@ class Project:
     category_name: str = ""
     category_url: str = ""
     client_name: str = ""
+    bid_count: int = 0
+
+    @property
+    def bids_full(self) -> bool:
+        return self.bid_count >= MAX_BIDS
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -34,4 +42,5 @@ class Project:
             category_name=data.get("category_name", ""),
             category_url=data.get("category_url", ""),
             client_name=data.get("client_name", ""),
+            bid_count=int(data.get("bid_count") or 0),
         )

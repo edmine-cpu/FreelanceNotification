@@ -3,7 +3,7 @@
 import logging
 
 from app.ai.store import AIStore
-from app.projects import Project
+from app.projects import MAX_BIDS, Project
 
 log = logging.getLogger(__name__)
 
@@ -24,3 +24,19 @@ async def bid_placed(ai_store: AIStore | None, source, user_id: int, project: Pr
     if found and ai_store is not None:
         ai_store.mark_bid_sent(user_id, project.id)
     return found
+
+
+FULL_NOTICE = f"На проекте уже {MAX_BIDS} ставок, Freelancehunt больше не принимает новые."
+
+
+async def bids_full_now(source, project: Project) -> bool:
+    """Re-read the project's bid count from Freelancehunt; the stored copy may
+    be minutes old. On an API error, trust the stored count."""
+    if source is None or not hasattr(source, "fetch_project"):
+        return project.bids_full
+    try:
+        live = await source.fetch_project(project.id)
+    except Exception:
+        log.warning("could not re-check bid count of project %s", project.id)
+        return project.bids_full
+    return bool(live and live.bids_full)

@@ -71,5 +71,49 @@ class BidPlacedTests(unittest.IsolatedAsyncioTestCase):
         store.mark_bid_sent.assert_not_called()
 
 
+class BidLimitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_project_counts_as_closed_and_parses_bid_count(self):
+        from app.config import build_category
+        from app.source.freelancehunt import _to_project
+
+        def handler(request):
+            return httpx.Response(200, json={"data": {"attributes": {"bid_count": 200, "status": {"id": 11}}}})
+        source = FreelancehuntSource(token="t", categories=[])
+        await source._client.aclose()
+        source._client = httpx.AsyncClient(base_url="https://api", transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(source.aclose)
+        self.assertEqual(await source.project_status("1"), 0)
+        item = {"id": 5, "attributes": {"name": "Бот", "bid_count": 200}}
+        parsed = _to_project(item, build_category(180))
+        self.assertEqual(parsed.bid_count, 200)
+        self.assertTrue(parsed.bids_full)
+        self.assertFalse(Project.from_dict({"id": "1"}).bids_full)
+
+    async def test_open_check_uses_live_count(self):
+        from dataclasses import replace
+        from app.telegram.bid_status import bids_full_now
+        stored = BidPlacedTests.project
+        live = replace(stored, bid_count=200)
+        self.assertTrue(await bids_full_now(Mock(fetch_project=AsyncMock(return_value=live)), stored))
+        failing = Mock(fetch_project=AsyncMock(side_effect=httpx.ConnectError("down")))
+        self.assertFalse(await bids_full_now(failing, stored))
+
+
+class MenuButtonTests(unittest.TestCase):
+    def test_owner_buttons(self):
+        from app.config import build_category
+        from app.telegram import keyboards
+
+        def callbacks(markup):
+            return [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+        self.assertIn("todo:0", callbacks(keyboards.start_menu_keyboard([build_category(180)], ai_enabled=True)))
+        self.assertNotIn("todo:0", callbacks(keyboards.start_menu_keyboard([build_category(180)])))
+        detail = callbacks(keyboards.project_detail_keyboard(BidPlacedTests.project, ai_enabled=True))
+        self.assertIn("genplace:7", detail)
+        self.assertIn("gen:7", detail)
+        self.assertNotIn("genplace:7", callbacks(keyboards.project_detail_keyboard(
+            BidPlacedTests.project, ai_enabled=True, bid_placed=True)))
+
+
 if __name__ == "__main__":
     unittest.main()

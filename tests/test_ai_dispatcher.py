@@ -154,6 +154,45 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
         self.assertIn("Сессия Freelancehunt истекла", self.session.requests[-1].text)
 
+    async def test_generate_and_place_posts_complete_bid(self):
+        bidder = Mock(submit=AsyncMock())
+        self.dp["bidder"] = bidder
+        await self.feed(callback="genplace:42")
+        bidder.submit.assert_awaited_once()
+        self.assertTrue(self.store.bid_sent(AI_OWNER_ID, "42"))
+        self.assertTrue(any("Отклик сделан" in (getattr(r, "text", None) or "") for r in self.session.requests))
+        await self.feed(callback="genplace:42")
+        bidder.submit.assert_awaited_once()
+
+    async def test_generate_and_place_without_browser_does_not_generate(self):
+        await self.feed(callback="genplace:42")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
+
+    async def test_todo_list_shows_matching_projects_without_bid(self):
+        from types import SimpleNamespace
+        await self.owner.store.mark_passed(["42", "43"])
+        self.dp["screener"] = Mock(screen=AsyncMock(
+            side_effect=lambda p: SimpleNamespace(tier="core" if p.id == "42" else "maybe")))
+
+        def shown():
+            texts = [b.callback_data for r in self.session.requests if getattr(r, "reply_markup", None)
+                     for row in r.reply_markup.inline_keyboard for b in row]
+            return texts
+        await self.feed(callback="todo:0")
+        self.assertIn("show:42", shown())
+        self.assertNotIn("show:43", shown())
+        self.store.log_bid(AI_OWNER_ID, project(), {"tier": "8"})
+        self.store.mark_bid_sent(AI_OWNER_ID, "42")
+        self.session.requests.clear()
+        await self.feed(callback="todo:0")
+        self.assertNotIn("show:42", shown())
+
+    async def test_todo_list_is_owner_only(self):
+        self.dp["screener"] = Mock(screen=AsyncMock())
+        await self.feed(callback="todo:0", uid=111)
+        self.dp["screener"].screen.assert_not_awaited()
+
     async def begin(self, pid="42"):
         await self.feed(callback="gen:"+pid)
         await self.feed(callback=self.latest_regen())

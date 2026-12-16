@@ -10,7 +10,7 @@ from . import formatting, keyboards
 def start_view(settings: Settings) -> tuple[str, InlineKeyboardMarkup]:
     return (
         formatting.format_start_menu(settings.category_label, ai_enabled=ai_allowed(settings.ai_user_id)),
-        keyboards.start_menu_keyboard(settings.categories),
+        keyboards.start_menu_keyboard(settings.categories, ai_enabled=ai_allowed(settings.ai_user_id)),
     )
 
 
@@ -52,8 +52,10 @@ def projects_page_view(
     *,
     passed_ids: set[str] | None = None,
     unfiltered: bool = False,
+    label: str | None = None,
+    nav_prefix: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    label = _filter_label(settings, filter_key, unfiltered)
+    label = label or _filter_label(settings, filter_key, unfiltered)
     allowed_ids = {category.skill_id for category in settings.categories}
     filtered = _filter_projects([p for p in projects if p.skill_id in allowed_ids], filter_key)
     # Filtered (📂) view: keep only orders that passed the primary check.
@@ -73,7 +75,8 @@ def projects_page_view(
     page = max(0, min(page, total_pages - 1))
 
     text = formatting.format_projects_page_header(label, page, total_pages, total)
-    markup = keyboards.projects_page_keyboard(filtered, page, page_size, filter_key, raw=unfiltered)
+    markup = keyboards.projects_page_keyboard(filtered, page, page_size, filter_key, raw=unfiltered,
+                                              nav_prefix=nav_prefix)
     return text, markup
 
 

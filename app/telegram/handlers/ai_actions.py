@@ -1,4 +1,6 @@
 """Owner-only manual bids. Pending corrections and operation IDs survive restart."""
+import asyncio
+import html
 import logging
 import json
 import re
@@ -20,8 +22,10 @@ from app.config import Settings
 from app.llm import QuotaExceededError
 from app.source import FreelancehuntSource
 from app.storage import StateStore
+from app.projects import Project
 from .. import formatting, keyboards
-from ..bid_status import bid_placed
+from ..views import projects_page_view
+from ..bid_status import FULL_NOTICE, bid_placed
 
 router = Router(name="ai_actions")
 log = logging.getLogger(__name__)
@@ -76,6 +80,9 @@ async def project_link(message: Message, store: StateStore, source: Freelancehun
     if not project:
         await message.answer("Не удалось загрузить проект с Freelancehunt." if project is False
                              else "Проект не найден на Freelancehunt.")
+        return
+    if project.bids_full:
+        await message.answer(FULL_NOTICE, parse_mode=None)
         return
     await store.add_manual_project(project)
     placed = await bid_placed(ai_store, source, message.from_user.id, project)
@@ -256,6 +263,117 @@ async def place_bid(callback: CallbackQuery, settings: Settings, store: StateSto
                                          parse_mode="HTML", reply_markup=keyboards.hide_keyboard())
     except TelegramAPIError:
         await callback.message.answer(formatting.BID_PLACED, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith(keyboards.CALLBACK_GEN_PLACE_PREFIX))
+async def generate_and_place(callback: CallbackQuery, settings: Settings, store: StateStore,
+                             bid_generator: BidGenerator | None, ai_store: AIStore, state: FSMContext,
+                             bidder: BrowserBidder | None = None, source: FreelancehuntSource | None = None):
+    """Generate a bid and post it right away, unless it has gaps to fill by hand."""
+    if not await _guard(callback, bid_generator):
+        return
+    await state.clear()
+    user_id = callback.from_user.id
+    project = await _find_project(store, settings, callback.data[len(keyboards.CALLBACK_GEN_PLACE_PREFIX):])
+    if project is None:
+        await callback.answer("Проект не найден в истории", show_alert=True)
+        return
+    if bidder is None:
+        await callback.answer("Отправка через браузер выключена на сервере (FH_AUTO_SUBMIT).", show_alert=True)
+        return
+    if await bid_placed(ai_store, source, user_id, project):
+        await callback.answer("Отклик по этому проекту уже сделан.", show_alert=True)
+        return
+    key = (user_id, project.id)
+    if key in _PLACING:
+        await callback.answer("Отклик уже отправляется…")
+        return
+    _PLACING.add(key)
+    try:
+        await callback.answer("Генерирую и оставляю отклик…")
+        try:
+            result = await bid_generator.generate_bid(project, operation_id=f"tg:{user_id}:{callback.id}")
+        except (BidGenerationError, QuotaExceededError) as exc:
+            await callback.message.reply(str(exc), parse_mode=None)
+            return
+        note = ""
+        gap = bid_gap(result)
+        if gap:
+            note = f"⚠️ Не отправил автоматически: {gap}."
+        else:
+            try:
+                await bidder.submit(order_from_bid(project.url, result))
+            except BidSubmitError as exc:
+                note = f"⚠️ Отклик не отправлен: {exc}"
+                if exc.reason == "session":
+                    note += " Войдите в Freelancehunt заново через экран браузера на VPS."
+            else:
+                ai_store.mark_bid_sent(user_id, project.id)
+    finally:
+        _PLACING.discard(key)
+    if note:
+        await callback.message.reply(html.escape(note) + "\n\n" + formatting.format_bid(result["rendered"]),
+                                     parse_mode="HTML", reply_markup=bid_keyboard(project.id, result))
+        return
+    await callback.message.reply(formatting.BID_PLACED + "\n\n" + formatting.format_bid(result["rendered"]),
+                                 parse_mode="HTML", reply_markup=keyboards.hide_keyboard())
+    card = callback.message.html_text or ""
+    if formatting.BID_NOT_PLACED in card:
+        try:
+            await callback.message.edit_text(
+                card.replace(formatting.BID_NOT_PLACED, formatting.BID_PLACED), parse_mode="HTML",
+                reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True, bid_placed=True))
+        except TelegramAPIError:
+            log.warning("could not mark project card %s as placed", project.id)
+
+
+TODO_LIMIT = 60
+TODO_LABEL = "🎯 Не сделан отклик"
+
+
+@router.callback_query(F.data.startswith(keyboards.CALLBACK_TODO_PREFIX))
+async def todo_list(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
+                    source: FreelancehuntSource | None = None, screener=None):
+    """Matching ("core") projects from the history that have no bid yet."""
+    if not await _guard(callback, need_generator=False):
+        return
+    if screener is None:
+        await callback.answer("AI-проверка выключена: список подходящих проектов недоступен.", show_alert=True)
+        return
+    try:
+        page = max(0, int(callback.data[len(keyboards.CALLBACK_TODO_PREFIX):] or 0))
+    except ValueError:
+        page = 0
+    await callback.answer("Проверяю проекты…")
+    todo = await _todo_projects(callback.from_user.id, settings, store, ai_store, source, screener)
+    text, markup = projects_page_view(todo, page, settings, label=TODO_LABEL,
+                                      nav_prefix=keyboards.CALLBACK_TODO_PREFIX)
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc):
+            await callback.message.answer(text, reply_markup=markup)
+
+
+async def _todo_projects(user_id, settings, store, ai_store, source, screener) -> list[Project]:
+    allowed = {category.skill_id for category in settings.categories}
+    passed = await store.passed_ids()
+    candidates = [p for p in await store.recent_projects()
+                  if p.skill_id in allowed and p.id in passed and not p.bids_full][:TODO_LIMIT]
+    # The screen result is cached per project and prompt, so only new ones cost a request.
+    slots = asyncio.Semaphore(5)
+
+    async def screen(project):
+        async with slots:
+            return await screener.screen(project)
+    verdicts = await asyncio.gather(*(screen(p) for p in candidates), return_exceptions=True)
+    core = [p for p, v in zip(candidates, verdicts) if getattr(v, "tier", "") == "core"]
+    # Oldest first: one read of the account's bids then covers the newer ones.
+    open_ = []
+    for project in sorted(core, key=lambda p: p.published_ts):
+        if not await bid_placed(ai_store, source, user_id, project):
+            open_.append(project)
+    return sorted(open_, key=lambda p: p.published_ts, reverse=True)
 
 
 @router.message(Command("bid_stats"))

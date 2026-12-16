@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from app.projects import Category, Project
+from app.projects import MAX_BIDS, Category, Project
 
 log = logging.getLogger(__name__)
 
@@ -138,13 +138,17 @@ class FreelancehuntSource:
         return _to_project(item, category)
 
     async def project_status(self, project_id: str) -> int:
-        """Status id of a project; 0 when it no longer exists."""
+        """Status id of a project; 0 when it no longer exists or already has
+        the maximum number of bids, so no bid can be placed any more."""
         async with self._request_slots:
             resp = await self._client.get(f"/projects/{project_id}")
         if resp.status_code == 404:
             return 0
         resp.raise_for_status()
-        return int((resp.json()["data"]["attributes"].get("status") or {}).get("id") or 0)
+        attrs = resp.json()["data"]["attributes"]
+        if int(attrs.get("bid_count") or 0) >= MAX_BIDS:
+            return 0
+        return int((attrs.get("status") or {}).get("id") or 0)
 
     async def project_outcome(self, project_id: str) -> tuple[int, str | None]:
         """(status id, chosen freelancer login or None) for a project."""
@@ -200,6 +204,7 @@ def _to_project(item: dict, category: Category) -> Project | None:
             category_name=category.name,
             category_url=category.listing_url,
             client_name=((attrs.get("employer") or {}).get("first_name") or "").strip(),
+            bid_count=int(attrs.get("bid_count") or 0),
         )
     except Exception:
         log.exception("failed to parse project item: %s", item)

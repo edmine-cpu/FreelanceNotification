@@ -29,12 +29,15 @@ def build_dispatcher(
     source: FreelancehuntSource,
     *, ai_store: AIStore | None = None,
     bidder=None,
+    screener=None,
 ) -> Dispatcher:
     dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp["source"] = source
     dp["ai_store"] = ai_store or AIStore(settings.state_file.parent / "ai.sqlite3")
     # The signed-in browser for the "Оставить отклик" button; None when off.
     dp["bidder"] = bidder
+    # The primary check, for the owner's "Не сделан отклик" list; None with AI off.
+    dp["screener"] = screener
     middleware = UserContextMiddleware(registry, generator_factory, dp["ai_store"])
     dp.message.outer_middleware(middleware)
     dp.callback_query.outer_middleware(middleware)

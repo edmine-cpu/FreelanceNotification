@@ -18,7 +18,7 @@ from app.ai.cases import MAX_CASES_BYTES, CasesJsonError, write_cases_json
 from app.ai.prompt_store import PromptJsonError, read_prompt_json, write_prompt_json
 from app.ai.policy import ai_allowed, ACCESS_DENIED
 from app.ai.store import AIStore
-from app.telegram.bid_status import bid_placed
+from app.telegram.bid_status import FULL_NOTICE, bid_placed, bids_full_now
 from app.source import FreelancehuntSource
 from app.storage import StateStore
 
@@ -675,6 +675,10 @@ async def handle_raw_page(
             replace(project, category_name=category.name, category_url=category.listing_url)
             for project in fetched if project.skill_id == skill_id
         ]
+        full = {project.id for project in fetched if project.bids_full}
+        fetched = [project for project in fetched if not project.bids_full]
+        if full:
+            await store.remove_projects(full)
         await store.add_projects(fetched)
         projects = fetched
     except Exception:
@@ -701,6 +705,10 @@ async def handle_show_project(
         await callback.answer("Проект не найден в истории", show_alert=True)
         return
 
+    if await bids_full_now(source, project):
+        await store.remove_projects({project.id})
+        await callback.answer(FULL_NOTICE + " Убрал его из списков.", show_alert=True)
+        return
     owner = ai_allowed(callback.from_user.id)
     placed = owner and await bid_placed(ai_store, source, callback.from_user.id, project)
     text = formatting.format_project_notification(project, bid_placed=placed if owner else None)
