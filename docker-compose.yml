@@ -11,6 +11,11 @@ services:
     environment:
       STATE_FILE: /data/state.json
       QUOTE_FILE: /data/quotes.json
+      # The remote screen for the Cloudflare check, behind nginx with HTTPS.
+      FH_REMOTE_URL: ${FH_REMOTE_URL:-https://fh.173-242-51-44.sslip.io}
+    # noVNC of the remote screen; only nginx on the same server reaches it.
+    ports:
+      - "127.0.0.1:6080:6080"
     volumes:
       - ./data:/data
     logging:

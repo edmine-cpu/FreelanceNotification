@@ -15,7 +15,7 @@ from app.config import Settings, build_category, parse_skill_ids
 from app.projects import Project
 from app.source import FreelancehuntSource
 from app.storage import StateStore
-from app.telegram import formatting, keyboards, views
+from app.telegram import bid_queue, formatting, keyboards, views
 from app.telegram.handlers.common import PLACING, render
 
 log = logging.getLogger(__name__)
@@ -334,7 +334,7 @@ class NotifierLoop:
                                               daily_limit=pilot.daily_limit if pilot else None)
                 except BidSubmitError as exc:
                     if exc.reason == "session":
-                        note = "Не отправил: нужен вход в Freelancehunt."
+                        note = await self._wait_for_check(project, result, message_id)
                         await self._stop_autopilot(str(exc))
                     elif exc.reason == "limit":
                         note = "Не отправил: лимит на сегодня исчерпан."
@@ -352,8 +352,8 @@ class NotifierLoop:
                 finally:
                     PLACING.discard(key)
             elif action == autopilot.ACT_DRAFT and pilot is not None and pilot.blocked \
-                    and pilot.effective_mode == autopilot.MODE_AUTO:
-                note = "Не отправил: нужен вход в Freelancehunt."
+                    and pilot.effective_mode == autopilot.MODE_AUTO and can_submit:
+                note = await self._wait_for_check(project, result, message_id)
             await self._show(message_id, views.draft_view(project, result, can_submit=can_submit, note=note))
             if not note and bid_gap(result):
                 await self._needs_you(message_id, action, formatting.NEEDS_YOU_GAP)
@@ -372,6 +372,14 @@ class NotifierLoop:
         except Exception:
             log.warning("could not tell the owner about project message %s", message_id)
 
+    async def _wait_for_check(self, project: Project, result: dict, message_id: int | None) -> str:
+        """The browser needs the check or a sign-in: a complete bid waits in the
+        queue and goes out after it. Returns the note for the project's message."""
+        if bid_gap(result):
+            return "Не отправил: нужен вход в Freelancehunt."
+        await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")), message_id)
+        return "Не отправил: нужен вход в Freelancehunt. В очереди, отправлю сам после проверки."
+
     async def _stop_autopilot(self, cause: str) -> None:
         """Freelancehunt asked to sign in again: stop sending and say so once,
         instead of failing on every following project."""
@@ -380,8 +388,10 @@ class NotifierLoop:
             return
         await self._store.update_prefs(autopilot_blocked="session")
         await self._bot.send_message(
-            chat_id=self._settings.telegram_chat_id, text=formatting.autopilot_blocked_alert(cause),
-            reply_markup=keyboards.autopilot_blocked_keyboard())
+            chat_id=self._settings.telegram_chat_id,
+            text=formatting.autopilot_blocked_alert(cause, remote=bool(getattr(self._settings, "fh_remote_url", ""))),
+            reply_markup=keyboards.autopilot_blocked_keyboard(
+                remote=bool(getattr(self._settings, "fh_remote_url", ""))))
 
     async def _limit_reached(self, pilot: autopilot.Autopilot | None) -> None:
         """Tell the owner once a day that the daily limit is used up."""

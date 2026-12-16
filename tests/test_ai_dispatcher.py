@@ -160,7 +160,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(callback=self.latest_callback("place:42:"))
         self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
         failed = self.session.requests[-1]
-        self.assertIn("Отклик не отправлен</b>: нужен вход в Freelancehunt", failed.text)
+        self.assertIn("Отклик не отправлен</b>: нужна проверка Cloudflare или вход в Freelancehunt", failed.text)
         self.assertIn("<pre>Вариант 1", failed.text)
         buttons = [b.callback_data for row in failed.reply_markup.inline_keyboard for b in row]
         self.assertEqual(buttons[0], self.latest_callback("place:42:"))

@@ -135,8 +135,8 @@ def submit_error(exc: Exception) -> str:
     """Why the browser could not post the bid, with what to do about it."""
     reason = getattr(exc, "reason", "")
     if reason == "session":
-        return ("нужен вход в Freelancehunt. Войди в аккаунт в браузере на сервере "
-                "и нажми «Повторить отправку».")
+        return ("нужна проверка Cloudflare или вход в Freelancehunt. Нажми «📱 Открыть браузер» "
+                "в «Автопилоте», пройди её и нажми «Повторить отправку».")
     if reason == "limit":
         return "дневной лимит откликов исчерпан. Его можно поднять: Автопилот → Лимит."
     if reason == "gap":
@@ -222,11 +222,59 @@ NEEDS_YOU_GAP = "✍️ Этот отклик сам отправить не м�
 NEEDS_YOU_SEND = "⚠️ Отклик не отправился. Причина и кнопка повтора в сообщении выше."
 NEEDS_YOU_PREPARE = "⚠️ Не получилось подготовить отклик на этот проект. Повторить можно кнопкой в сообщении выше."
 
-def autopilot_blocked_alert(cause: str) -> str:
-    """cause: what the browser met, e.g. the Cloudflare check or an expired session."""
+def autopilot_blocked_alert(cause: str, *, remote: bool = False) -> str:
+    """cause: what the browser met, e.g. the Cloudflare check or an expired session.
+    remote: the check can be passed from a phone through the bot's link."""
+    how = ("Нажми «📱 Открыть браузер»: пришлю ссылку, проверку можно пройти с телефона."
+           if remote else
+           "Открой браузер на сервере, пройди проверку или войди в аккаунт и нажми кнопку ниже.")
     return ("⚠️ <b>Автопилот остановлен</b>\n"
             f"{html.escape(cause)} Отправить отклик не получилось, пока готовлю черновики.\n\n"
-            "Открой браузер на сервере, пройди проверку или войди в аккаунт и нажми кнопку ниже.")
+            f"{how}\nГотовые отклики встают в очередь и уйдут сами, как только вход заработает.")
+
+
+REMOTE_OFF = ("Браузер с телефона на сервере не настроен. Открой его с компьютера "
+              "(deploy/README.md, «Автоотклик через браузер») и нажми «Я прошёл проверку».")
+REMOTE_BUSY = "Сначала дождись проверки входа: она уже идёт."
+RESUME_STARTED = "Проверяю вход. Потом отправлю отклики из очереди."
+
+
+def remote_opened(minutes: int, queued: int) -> str:
+    waiting = f"В очереди откликов: <b>{queued}</b>. " if queued else ""
+    return ("📱 <b>Браузер открыт</b>\n"
+            "Открой ссылку на телефоне, пройди проверку Cloudflare или войди в аккаунт, "
+            "потом нажми «Готово».\n\n"
+            f"{waiting}Через {minutes} мин. браузер закроется сам, и я проверю вход. "
+            "Пока он открыт, отклики не отправляются.\n"
+            "Пароль уже в ссылке, не пересылай её.")
+
+
+REMOTE_CLOSED = "Браузер закрыт. Автопилот по-прежнему ждёт проверки."
+
+
+def resume_failed(problem: str, *, timed_out: bool = False) -> str:
+    head = "Браузер закрылся по времени. " if timed_out else ""
+    return ("⚠️ <b>Вход ещё не работает</b>\n"
+            f"{head}{html.escape(problem)}\n\n"
+            "Открой браузер ещё раз. Очередь откликов сохранена.")
+
+
+def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, stopped: str,
+                left: int, timed_out: bool = False) -> str:
+    lines = ["✅ <b>Вход работает, автопилот снова отправляет</b>"]
+    if timed_out:
+        lines.append("Браузер закрылся по времени, проверку ты уже прошёл.")
+    if sent or failed or skipped or left:
+        lines.append(f"Из очереди отправлено: <b>{sent}</b>")
+    if skipped:
+        lines.append(f"Уже не нужны (отклик есть или проекта нет): {skipped}")
+    if failed:
+        lines += ["", "Не отправились, причина в сообщении проекта:", *_bulk_items(failed)]
+    if stopped:
+        lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
+        if left:
+            lines.append(f"Остались черновиками с кнопкой отправки: {left}")
+    return "\n".join(lines)
 
 
 def autopilot_limit_alert(limit: int) -> str:
@@ -299,7 +347,9 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
     if not ai_on:
         warnings.append("⚠️ ИИ отключён на сервере: фильтр и отклики не работают.")
     elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
-        warnings.append("⚠️ Нужно заново войти в Freelancehunt на сервере. Пока готовлю черновики, но не отправляю.")
+        queued = f" В очереди: {pilot.queued}." if pilot.queued else ""
+        warnings.append("⚠️ Нужна проверка Cloudflare или вход в Freelancehunt. Пока готовлю черновики, "
+                        f"но не отправляю.{queued} Кнопка «📱 Открыть браузер» в «Автопилоте».")
     elif (sent_today is not None and sent_today >= pilot.daily_limit
           and pilot.effective_mode == autopilot.MODE_AUTO):
         warnings.append("⚠️ Лимит на сегодня исчерпан. Дальше готовлю черновики.")
@@ -602,7 +652,7 @@ def bulk_stop_reason(exc: Exception) -> str:
     """Why the whole pass ends, not just one bid."""
     if getattr(exc, "reason", "") == "limit":
         return "дневной лимит откликов исчерпан. Поднять его можно в «Автопилот» → «Лимит»."
-    return f"{exc} Открой браузер на сервере, войди в аккаунт и запусти ещё раз."
+    return f"{exc} Пройди проверку («Автопилот» → «📱 Открыть браузер») и запусти ещё раз."
 
 
 def _bulk_items(items: list[tuple[Project, str]]) -> list[str]:

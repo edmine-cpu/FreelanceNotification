@@ -1,3 +1,5 @@
-from .freelancehunt import BidOrder, BidSubmitError, BrowserBidder, bid_gap, order_from_bid, order_problem
+from .freelancehunt import (REMOTE_MINUTES, BidOrder, BidSubmitError, BrowserBidder, bid_gap, order_from_bid,
+                            order_problem, remote_link)
 
-__all__ = ["BidOrder", "BidSubmitError", "BrowserBidder", "bid_gap", "order_from_bid", "order_problem"]
+__all__ = ["REMOTE_MINUTES", "BidOrder", "BidSubmitError", "BrowserBidder", "bid_gap", "order_from_bid",
+           "order_problem", "remote_link"]

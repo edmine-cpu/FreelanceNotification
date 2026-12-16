@@ -183,7 +183,9 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ap:unblock", self.buttons(alert["reply_markup"]))
         draft = bot.edit_message_text.await_args.kwargs
         self.assertIn("нужен вход", draft["text"])
+        self.assertIn("В очереди", draft["text"])
         self.assertIn("place:1:v1", self.buttons(draft["reply_markup"]))
+        self.assertEqual([(i["id"], i["v"], i["msg"]) for i in self.prefs["autopilot_queue"]], [("1", "v1", 555)])
         # The next project is prepared without another browser start or alert.
         bot, generator = await self.run_project(self.prefs, bidder)
         self.assertEqual(bidder.submit.await_count, 1)
@@ -198,6 +200,24 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         alert = bot.send_message.await_args_list[1].kwargs
         self.assertIn("проверку Cloudflare", alert["text"])
         self.assertIn("пройди проверку", alert["text"])
+        self.assertNotIn("ap:remote", self.buttons(alert["reply_markup"]))
+
+    async def test_alert_offers_the_phone_browser_when_it_is_set_up(self):
+        bidder = Mock(submit=AsyncMock(
+            side_effect=BidSubmitError("session", "Freelancehunt показал проверку Cloudflare.")))
+        bot = AsyncMock()
+        self.prefs = {}
+
+        async def update(**values):
+            self.prefs.update(values)
+
+        store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
+        notifier = NotifierLoop(bot, store, Mock(), SimpleNamespace(telegram_chat_id="1", fh_remote_url="https://x"),
+                                user_id=AI_OWNER_ID, bidder=bidder)
+        await notifier._stop_autopilot("Freelancehunt показал проверку Cloudflare.")
+        alert = bot.send_message.await_args.kwargs
+        self.assertIn("с телефона", alert["text"])
+        self.assertEqual(self.buttons(alert["reply_markup"])[:2], ["ap:remote", "ap:unblock"])
 
     async def test_daily_limit_is_announced_once_a_day(self):
         bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("limit", "Достигнут дневной лимит.")))

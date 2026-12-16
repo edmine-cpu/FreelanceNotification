@@ -8,8 +8,9 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # Chromium with a virtual screen places bids on Freelancehunt (app/browser).
+# x11vnc + noVNC share that screen when the Cloudflare check is passed from a phone.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 xvfb fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends libatomic1 xvfb fonts-dejavu-core x11vnc novnc websockify \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

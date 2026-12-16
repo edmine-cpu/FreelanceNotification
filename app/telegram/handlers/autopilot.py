@@ -9,9 +9,10 @@ from aiogram.types import CallbackQuery, Message
 
 from app import autopilot
 from app.config import Settings
+from app.browser import BidSubmitError
 from app.storage import StateStore
 
-from .. import formatting, keyboards, views
+from .. import bid_queue, formatting, keyboards, views
 from . import common
 from .common import OWNER_ONLY, edit, ensure_allowed, is_owner
 
@@ -47,13 +48,17 @@ async def autopilot_command(message: Message, settings: Settings, store: StateSt
 
 @router.callback_query(F.data.regexp(r"^ap(:|$)"))
 async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: StateStore,
-                           state: FSMContext, bidder=None) -> None:
+                           state: FSMContext, bidder=None, ai_store=None, source=None) -> None:
     if not await ensure_allowed(callback, settings):
         return
     await state.clear()
     parts = (callback.data or "").split(":")[1:]
     section = parts[0] if parts else ""
     value = parts[1] if len(parts) > 1 else ""
+    if section in {"remote", "unblock"} and bidder is not None:
+        await _check_flow(callback, section, value, settings=settings, store=store, bidder=bidder,
+                          ai_store=ai_store, source=source)
+        return
     pilot = await autopilot.load(store, settings, bidder)
     categories = settings.categories
     skill_ids = [category.skill_id for category in categories]
@@ -137,9 +142,44 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
     elif section == "unblock":
         await store.update_prefs(autopilot_blocked=None)
         toast = "Продолжаю. Следующий отклик отправлю сам."
+    elif section == "remote":
+        await callback.answer(_NO_BROWSER, show_alert=True)
+        return
 
     await edit(callback, *await screen(settings, store, bidder))
     await callback.answer(toast)
+
+
+async def _check_flow(callback: CallbackQuery, section: str, value: str, **deps) -> None:
+    """The Cloudflare check: open the browser for the phone, close it, or check
+    the sign-in and send the queued bids ("unblock" and "Done")."""
+    user_id = callback.from_user.id
+    chat_id = callback.message.chat.id if callback.message else user_id
+    bidder, settings = deps["bidder"], deps["settings"]
+    if bid_queue.busy(user_id):
+        await callback.answer(formatting.REMOTE_BUSY, show_alert=True)
+        return
+    if section == "remote" and value == "close":
+        await bidder.close_remote()
+        await callback.answer()
+        await edit(callback, formatting.REMOTE_CLOSED,
+                   keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
+        return
+    if section == "remote" and value != "done":
+        if not settings.fh_remote_url:
+            await callback.answer(formatting.REMOTE_OFF, show_alert=True)
+            return
+        await callback.answer("Открываю браузер…")
+        try:
+            await bid_queue.open_screen(callback.bot, chat_id, user_id=user_id, **deps)
+        except BidSubmitError as exc:
+            await callback.message.answer(f"⚠️ {exc}")
+        return
+    await callback.answer(formatting.RESUME_STARTED)
+    if section == "remote":
+        # "Done": the link is no longer needed.
+        await edit(callback, formatting.RESUME_STARTED, None)
+    bid_queue.start(bid_queue.resume(callback.bot, chat_id, user_id=user_id, **deps))
 
 
 def _int(raw: str) -> int:

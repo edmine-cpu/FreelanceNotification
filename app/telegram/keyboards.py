@@ -381,10 +381,20 @@ def retry_ai_keyboard(operation_id: str) -> InlineKeyboardMarkup:
     return _markup([_button("🔁 Повторить", CALLBACK_RETRY_AI_PREFIX + operation_id), _hide()])
 
 
-def autopilot_blocked_keyboard() -> InlineKeyboardMarkup:
+def autopilot_blocked_keyboard(*, remote: bool = False) -> InlineKeyboardMarkup:
+    """remote: the server shares the browser's screen, the check can be passed from a phone."""
     return _markup(
-        [_button("▶️ Я вошёл, продолжай", "ap:unblock")],
+        [_button("📱 Открыть браузер", "ap:remote")] if remote else [],
+        [_button("▶️ Я прошёл проверку, продолжай", "ap:unblock")],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _hide()],
+    )
+
+
+def remote_screen_keyboard(link: str) -> InlineKeyboardMarkup:
+    return _markup(
+        [InlineKeyboardButton(text="📱 Открыть браузер", url=link)],
+        [_button("✅ Готово, проверь", "ap:remote:done")],
+        [_button("✖️ Закрыть браузер", "ap:remote:close")],
     )
 
 
@@ -409,7 +419,8 @@ def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None) 
         [_button("🤔 Под вопросом", "ap:maybe"), _button("💰 Бюджет", "ap:budget")],
     ]
     if pilot.blocked and mode == autopilot.MODE_AUTO:
-        rows.append([_button("▶️ Я вошёл, продолжай", "ap:unblock")])
+        rows.append([_button("📱 Открыть браузер", "ap:remote"),
+                     _button("▶️ Я прошёл, продолжай", "ap:unblock")])
     if mode != autopilot.MODE_OFF:
         rows.append([_button("▶️ Продолжить", "ap:resume")] if pilot.paused(now)
                     else [_button("⏸ Пауза автопилота", "ap:pause")])

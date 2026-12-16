@@ -120,6 +120,10 @@ class Settings(BaseSettings):
     fh_auto_submit: bool = False
     fh_browser_profile: Path = Path("/data/browser/freelancehunt")
     fh_auto_submit_daily_limit: int = Field(default=20, ge=1, le=200)
+    # Public HTTPS address of the remote screen (noVNC, port 6080 behind a
+    # reverse proxy): the owner passes the Cloudflare check from a phone.
+    # Empty: the bot only says to open the browser on the server.
+    fh_remote_url: str = ""
 
     @field_validator("ai_user_id", mode="before")
     @classmethod

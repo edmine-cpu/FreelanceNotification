@@ -3,6 +3,10 @@
 The profile is created by hand once (see browser/login). The browser runs with
 a window on a virtual screen: Freelancehunt's Cloudflare rejects headless mode.
 Only one browser runs at a time, because Chromium locks its profile.
+
+When Freelancehunt shows the Cloudflare check, the owner passes it on the same
+profile through a "remote screen": Chromium on a virtual screen, shared over
+noVNC behind a one-time password (open_remote). No bid is sent while it is open.
 """
 
 import asyncio
@@ -11,6 +15,9 @@ import json
 import logging
 import os
 import re
+import secrets
+import string
+import tempfile
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -45,6 +52,14 @@ _REFUSAL_RE = re.compile(
 _CHALLENGE_TITLES = ("один момент", "just a moment", "attention required")
 # Key suffix in the daily counter file for bids sent with a button.
 _MANUAL = ":manual"
+# A page only a signed-in account opens: the check after the remote screen.
+CHECK_URL = "https://freelancehunt.com/my/portfolio"
+# The remote screen: noVNC on this port inside the container, open this long.
+REMOTE_PORT = 6080
+REMOTE_MINUTES = 15
+_REMOTE_DISPLAY = ":98"
+_NOVNC = "/usr/share/novnc"
+_REMOTE_BUSY = "Сейчас открыт браузер для проверки, отклик отправлю после неё."
 
 
 class BidSubmitError(Exception):
@@ -132,6 +147,40 @@ def form_amount(order: BidOrder, form_currency: str) -> Decimal:
     return round_up(value, _STEPS.get(form_currency, Decimal("1")))
 
 
+def remote_link(base_url: str, password: str) -> str:
+    """The noVNC page that connects at once. The password is in the fragment,
+    so it never reaches the server's logs."""
+    return (f"{base_url.rstrip('/')}/vnc.html#autoconnect=1&resize=scale&reconnect=1"
+            f"&show_dot=1&password={password}")
+
+
+@dataclass
+class _Remote:
+    password: str
+    deadline: float
+    chrome: asyncio.subprocess.Process
+    helpers: list[asyncio.subprocess.Process]
+
+
+async def _spawn(*args: str, env: dict | None = None) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *args, env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+
+
+async def _stop(proc: asyncio.subprocess.Process, grace: float) -> None:
+    """SIGTERM first: Chromium then saves the cookies of the passed check."""
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), grace)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
 def _plain(value: Decimal) -> str:
     text = format(value, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
@@ -147,6 +196,7 @@ class BrowserBidder:
         # does not reset the daily limit.
         self._counter = self._profile.parent / f"{self._profile.name}.sent.json"
         self._sent: dict[str, int] = self._load_sent()
+        self._remote: _Remote | None = None
 
     def signed_in(self) -> bool:
         return (self._profile / "Default" / "Cookies").exists()
@@ -189,6 +239,8 @@ class BrowserBidder:
             day = time.strftime("%Y-%m-%d")
             if dry_run_screenshot is None and self._sent.get(day, 0) >= limit:
                 raise BidSubmitError("limit", f"Достигнут дневной лимит автооткликов ({limit}).")
+            if self._remote is not None:
+                raise BidSubmitError("session", _REMOTE_BUSY)
             if not self.signed_in():
                 raise BidSubmitError("session", "Браузер ещё не вошёл в Freelancehunt.")
             async with self._virtual_display() as display:
@@ -197,6 +249,89 @@ class BrowserBidder:
                 self._sent = {day: self._sent.get(day, 0) + 1,
                               day + _MANUAL: self._sent.get(day + _MANUAL, 0) + int(manual)}
                 self._save_sent()
+
+    async def check_session(self) -> str:
+        """Open a signed-in page; empty when it opens without a check or a
+        sign-in, otherwise what stood in the way."""
+        async with self._lock:
+            if self._remote is not None:
+                return "браузер для проверки ещё открыт."
+            if not self.signed_in():
+                return "Браузер ещё не вошёл в Freelancehunt."
+            try:
+                async with self._virtual_display() as display:
+                    await self._browse(display, lambda page: self._open(page, CHECK_URL, want_form=False),
+                                       CHECK_URL)
+            except BidSubmitError as exc:
+                return str(exc)
+            return ""
+
+    # --- The remote screen ---
+
+    def remote_password(self) -> str | None:
+        """The open remote screen's password, None when it is closed."""
+        return self._remote.password if self._remote is not None else None
+
+    async def open_remote(self, url: str = CHECK_URL) -> str:
+        """Start Chromium on the bot's profile with a screen shared over noVNC;
+        returns the one-time password. A second call returns the same one."""
+        async with self._lock:
+            if self._remote is not None:
+                return self._remote.password
+            alphabet = string.ascii_letters + string.digits
+            password = "".join(secrets.choice(alphabet) for _ in range(8))  # VNC reads 8 characters
+            helpers: list[asyncio.subprocess.Process] = []
+            chrome = None
+            try:
+                helpers.append(await _spawn("Xvfb", _REMOTE_DISPLAY, "-screen", "0", "1280x900x24",
+                                            "-nolisten", "tcp"))
+                await asyncio.sleep(1)
+                fd, secret = tempfile.mkstemp(prefix="vnc-")
+                with os.fdopen(fd, "w") as file:
+                    file.write(password + "\n")
+                # rm: x11vnc deletes the file once it has read the password.
+                helpers.append(await _spawn("x11vnc", "-display", _REMOTE_DISPLAY, "-rfbport", "5900",
+                                            "-localhost", "-forever", "-shared", "-quiet",
+                                            "-passwdfile", f"rm:{secret}"))
+                helpers.append(await _spawn("websockify", "--web", _NOVNC, f"0.0.0.0:{REMOTE_PORT}",
+                                            "localhost:5900"))
+                self._clear_stale_lock()
+                chrome = await _spawn(
+                    await self._chrome_path(), "--no-sandbox", f"--user-data-dir={self._profile}",
+                    "--password-store=basic", "--disable-dev-shm-usage", "--no-first-run",
+                    "--no-default-browser-check", "--window-position=0,0", "--window-size=1280,900", url,
+                    env={**os.environ, "DISPLAY": _REMOTE_DISPLAY})
+                await asyncio.sleep(2)
+                if any(proc.returncode is not None for proc in [chrome, *helpers]):
+                    raise RuntimeError("a remote screen process exited at start")
+            except Exception:
+                log.exception("could not open the remote screen")
+                for proc in [p for p in (chrome,) if p] + helpers[::-1]:
+                    await _stop(proc, 5)
+                raise BidSubmitError("failed", "Не получилось открыть браузер на сервере.") from None
+            self._remote = _Remote(password, time.time() + REMOTE_MINUTES * 60, chrome, helpers)
+            log.info("remote screen opened for %s min", REMOTE_MINUTES)
+            return password
+
+    async def close_remote(self) -> bool:
+        """Close the remote screen, Chromium first so it saves the profile.
+        False when none was open."""
+        async with self._lock:
+            remote = self._remote
+            if remote is None:
+                return False
+            await _stop(remote.chrome, 20)
+            for proc in reversed(remote.helpers):
+                await _stop(proc, 5)
+            self._remote = None
+            log.info("remote screen closed")
+            return True
+
+    async def _chrome_path(self) -> str:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as playwright:
+            return playwright.chromium.executable_path
 
     @contextlib.asynccontextmanager
     async def _virtual_display(self) -> AsyncIterator[str]:
@@ -221,6 +356,10 @@ class BrowserBidder:
             (self._profile / name).unlink(missing_ok=True)
 
     async def _run(self, order: BidOrder, display: str, dry_run_screenshot: Path | None) -> None:
+        await self._browse(display, lambda page: self._fill_and_send(page, order, dry_run_screenshot), order.url)
+
+    async def _browse(self, display: str, work, url: str) -> None:
+        """Start Chromium on the profile and run work(page) in it."""
         from playwright.async_api import Error as PlaywrightError, async_playwright
 
         self._clear_stale_lock()
@@ -233,13 +372,13 @@ class BrowserBidder:
             page = context.pages[0] if context.pages else await context.new_page()
             page.set_default_timeout(30_000)
             try:
-                await self._fill_and_send(page, order, dry_run_screenshot)
+                await work(page)
             except BidSubmitError:
                 await self._keep_screenshot(page)
                 raise
             except PlaywrightError as exc:
                 await self._keep_screenshot(page)
-                log.warning("browser bid failed for %s: %s", order.url, exc)
+                log.warning("browser failed on %s: %s", url, exc)
                 raise BidSubmitError("failed", "Браузер не смог заполнить форму ставки.") from None
             finally:
                 await context.close()
@@ -248,13 +387,15 @@ class BrowserBidder:
         with contextlib.suppress(Exception):
             await page.screenshot(path=str(self._profile.parent / "last_error.png"))
 
-    async def _open(self, page, url: str):
+    async def _open(self, page, url: str, *, want_form: bool = True):
         response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         title = (await page.title()).lower()
         if (response is not None and response.status in (403, 503)) or any(t in title for t in _CHALLENGE_TITLES):
             raise BidSubmitError("session", "Freelancehunt показал проверку Cloudflare.")
         if "/login" in page.url or await page.locator("input[type=password]").count():
             raise BidSubmitError("session", "Сессия Freelancehunt истекла.")
+        if not want_form:
+            return None
         form = page.locator(BID_FORM).first
         try:
             await form.wait_for(state="attached", timeout=15_000)

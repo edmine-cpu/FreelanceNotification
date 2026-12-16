@@ -47,6 +47,8 @@ class Autopilot:
     pause_until: float = 0
     # "session": Freelancehunt asked to sign in again; bids are only prepared.
     blocked: str = ""
+    # Complete bids waiting for the block to lift (app.telegram.bid_queue).
+    queued: int = 0
 
     def paused(self, now: float | None = None) -> bool:
         return self.pause_until > (time.time() if now is None else now)
@@ -113,6 +115,7 @@ def resolve(prefs: dict, *, default_limit: int, can_submit: bool, draft_default:
         bid_without_budget=prefs.get("autopilot_no_budget") is not False,
         pause_until=float(pause) if isinstance(pause, (int, float)) and not isinstance(pause, bool) else 0,
         blocked=blocked if isinstance(blocked, str) else "",
+        queued=len(prefs["autopilot_queue"]) if isinstance(prefs.get("autopilot_queue"), list) else 0,
     )
 
 
