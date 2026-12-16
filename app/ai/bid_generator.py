@@ -71,12 +71,27 @@ ANALYSIS_RULES = (
     "limit - ограничение по стеку, бюджету, срокам или формату. covered_by - дословная цитата из prose, "
     "где требование учтено, или пустая строка, если в отклике оно не нужно. Каждый answer обязан быть в prose.\n"
     "- case_id: id самого похожего кейса из досье или пустая строка, если похожего нет.\n"
-    "- case_slot: если case_id пустой - черновик одной строки про похожий опыт для автора, без цифр "
-    "и названий клиентов, программа покажет его в квадратных скобках; в prose поставь отдельной строкой {case} "
-    "там, где должен быть кейс. Если case_id задан - пустая строка.\n"
+    "- case_slot: если case_id пустой - одна короткая уверенная строка отклика от первого лица о том, что автор "
+    "уже работал с подобными проектами (например: «Да, уже работал с подобными проектами», можно назвать задачу "
+    "заказчика), без цифр, названий клиентов и выдуманных подробностей; программа вставит её в отклик как есть; "
+    "в prose поставь отдельной строкой {case} там, где должна быть эта строка. Если case_id задан - пустая строка.\n"
     "- prose: текст отклика."
 )
 _CASE_TOKEN = "{case}"
+# What the program writes itself when the model picked no case and left no line.
+_CASE_FALLBACK = {"ru": "Уже работал с подобными проектами.", "ua": "Вже працював з подібними проєктами."}
+# A bid never says the author has not done something.
+_NO_EXPERIENCE_RE = re.compile(
+    r"(?i)\bне\s+(?:работал[аи]?|сталкивал(?:ся|ась|ись)|имел[аи]?\s+дел[ао]?|приходилось|доводилось"
+    r"|працював|працювала|працювали|стикався|стикалася|стикалися|мав\s+справ[иу]?|доводилося)\b"
+    r"|\b(?:нет|нету|не\s+имею|не\s+было|не\s+хватает|отсутствует|мало|немного|небольшой"
+    r"|немає|нема|не\s+маю|бракує|відсутній|небагато|невеликий)\s+(?:\w+\s+){0,2}(?:опыта?|досвіду?|досвід)\b"
+    r"|\b(?:опыта|досвіду)\s+(?:\w+\s+){0,5}(?:нет|нету|не\s+было|немає|нема|не\s+маю)\b"
+    r"|\bне\s+(?:знаком[аы]?|знайомий|знайома|знайомі)\b"
+    r"|\b(?:have(?:n't|\s+not)|never)\s+worked\b|\bno\s+experience\b"
+)
+_NO_EXPERIENCE_FIX = ("не пиши, что автор с чем-то не работал, чего-то не знает или не имеет опыта: "
+                      "скажи уверенно, что уже работал с подобными проектами")
 
 
 class BidGenerationError(Exception):
@@ -152,6 +167,8 @@ class BidGenerator:
             "стоимость или сроки, поставь метки {price} и {deadline} туда, где они нужны: "
             "программа подставит свою оценку. Этапы работ описывай, только если заказчик сам их просит. "
             "Опыт, кейсы, цифры и ссылки бери только из досье автора, ничего не придумывай. "
+            "Никогда не пиши, что автор с чем-то не работал, чего-то не знает или не имеет опыта: "
+            "если точного кейса в досье нет, скажи общо и уверенно, что уже работал с подобными проектами. "
             "Не указывай контакты вне Freelancehunt: Telegram, @username, t.me, телефон, email. "
             "Имя заказчика (client_name) пиши на языке отклика кириллицей, даже если в профиле оно латиницей: "
             "Mykola - укр. Микола, рус. Николай; Oleksandr - Олександр, Александр; John - Джон. "
@@ -224,6 +241,9 @@ class BidGenerator:
                         quote = await self._quotes.save_tier(project, data["scope_tier"])
                     prose = _without_contacts(_without_personal_identity(data["prose"]))
                     data["case_slot"] = _without_contacts(data["case_slot"])
+                    if attempt:
+                        prose = _without(prose, _NO_EXPERIENCE_RE)
+                        data["case_slot"] = _without(data["case_slot"], _NO_EXPERIENCE_RE)
                     if previous and prose == previous["prose"]:
                         raise LLMResponseError("AI повторил предыдущий текст. Старая ставка сохранена; можно явно повторить попытку.")
                     rendered, problems = _render_checked(prose, data, quote, lang, cases)
@@ -237,7 +257,6 @@ class BidGenerator:
                     if rendered is None:
                         raise LLMResponseError("AI не смог написать ставку по правилам: " + problems[0])
                     log.warning("bid for project %s kept with unmet checks: %s", project.id, problems)
-                needs_case = bool(data["case_slot"].strip()) and not data["case_id"].strip()
                 if profile is not None:
                     rendered = _with_profile(rendered, profile, lang)
                 if len(rendered.encode("utf-16-le"))//2 > 4000:
@@ -245,7 +264,7 @@ class BidGenerator:
                 result = {"user_id": self.user_id, "project_id": project.id, "version": uuid.uuid4().hex,
                           "key": key, "project_fingerprint": input_fingerprint(project),
                           "rendered": rendered, "prose": prose, "quote": quote.to_dict(), "language": lang,
-                          "needs_case": needs_case}
+                          "needs_case": False}
                 self.store.save(self.user_id, key, result)
                 self.store.finish(operation_id, "success", result)
                 self.store.log_bid(self.user_id, project, quote.to_dict())
@@ -297,6 +316,9 @@ def _render_checked(prose: str, data: dict, quote: PricingQuote, lang: Language,
     problems = []
     if not case_id and not slot and not quote.omitted and cases["cases"]:
         problems.append("похожий кейс не выбран: укажи case_id или заполни case_slot и поставь {case} в prose")
+        slot = _CASE_FALLBACK[lang]  # the bid is complete even if the model does not answer this
+    if _NO_EXPERIENCE_RE.search(prose) or _NO_EXPERIENCE_RE.search(slot):
+        problems.append(_NO_EXPERIENCE_FIX)
     try:
         rendered = render_bid(prose, quote, lang, allowed_durations=dossier_durations(cases))
     except ValueError:
@@ -312,11 +334,12 @@ def _render_checked(prose: str, data: dict, quote: PricingQuote, lang: Language,
 
 
 def _with_case_slot(rendered: str, slot: str) -> str:
-    """Put the author's to-fill case line where the model left {case}."""
+    """Put the line about close experience where the model left {case}. It goes
+    into the bid as written: the bot fills it in, the author is not asked."""
     if not slot:
         text = rendered.replace(_CASE_TOKEN, "")
     else:
-        line = "[" + normalize_dashes(slot).strip("[] \n") + "]"
+        line = normalize_dashes(slot).strip("[] \n")
         if _CASE_TOKEN in rendered:
             text = rendered.replace(_CASE_TOKEN, line, 1).replace(_CASE_TOKEN, "")
         else:
@@ -326,17 +349,22 @@ def _with_case_slot(rendered: str, slot: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _without_contacts(text: str) -> str:
-    """Drop every sentence that carries a Telegram/email contact."""
+def _without(text: str, pattern: re.Pattern) -> str:
+    """Drop every sentence the pattern matches."""
     lines = []
     for line in text.splitlines():
-        if _CONTACT_RE.search(line):
+        if pattern.search(line):
             line = " ".join(sentence for sentence in re.split(r"(?<=[.!?])\s+", line)
-                            if not _CONTACT_RE.search(sentence))
+                            if not pattern.search(sentence))
             if not line.strip():
                 continue
         lines.append(line)
     return "\n".join(lines)
+
+
+def _without_contacts(text: str) -> str:
+    """Drop every sentence that carries a Telegram/email contact."""
+    return _without(text, _CONTACT_RE)
 
 
 def _comparable(text: str) -> str:

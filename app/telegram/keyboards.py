@@ -32,6 +32,8 @@ CALLBACK_PICK_CATEGORY_PREFIX = "pcat:"
 CALLBACK_BIDS = "bids"
 CALLBACK_BIDS_STATS = "bids:stats"
 CALLBACK_BIDS_COSTS = "bids:cost"
+CALLBACK_BIDS_BALANCE = "bids:bal"        # enter the API balance; bids:bal:clear forgets it
+CALLBACK_BULK = "bulk"                    # bid on every project without a bid: bulk, bulk:go, bulk:stop
 CALLBACK_AUTOPILOT = "ap"
 CALLBACK_CATEGORIES = "cats"
 CALLBACK_CATEGORY_PREFIX = "cat:"
@@ -86,7 +88,7 @@ def canonical(data: str | None) -> str | None:
 
 
 # Callbacks only the owner may use; everyone else gets a short refusal.
-OWNER_ONLY_PREFIXES = ("prof:rules", "prof:ex", "prof:cases", "ap", "bids", "cgen")
+OWNER_ONLY_PREFIXES = ("prof:rules", "prof:ex", "prof:cases", "ap", "bids", "cgen", "bulk")
 
 # Filter key used in `list:<filter>:<page>` callbacks to mean "every category".
 LIST_FILTER_ALL = "all"
@@ -252,7 +254,8 @@ def projects_page_keyboard(
     ]
     rows = [numbers, _pager(page, total_pages, nav)]
     if todo:
-        rows += [[_button("🔄 Обновить", f"{CALLBACK_TODO_PREFIX}0")], [_button(BACK, CALLBACK_BIDS), _menu()]]
+        rows += [[_button("⚡ Откликнуться на все", CALLBACK_BULK)],
+                 [_button("🔄 Обновить", f"{CALLBACK_TODO_PREFIX}0")], [_button(BACK, CALLBACK_BIDS), _menu()]]
         return _markup(*rows)
     switch = [_button("📂 Категория", f"{CALLBACK_PICK_CATEGORY_PREFIX}0")]
     if single and can_toggle_raw:
@@ -484,6 +487,31 @@ def bids_keyboard(todo: int | None = None) -> InlineKeyboardMarkup:
 
 def report_keyboard(refresh: str) -> InlineKeyboardMarkup:
     return _markup([_button("🔄 Обновить", refresh)], [_button(BACK, CALLBACK_BIDS), _menu()])
+
+
+def costs_keyboard() -> InlineKeyboardMarkup:
+    return _markup([_button("💳 Указать баланс", CALLBACK_BIDS_BALANCE), _button("🔄 Обновить", CALLBACK_BIDS_COSTS)],
+                   [_button(BACK, CALLBACK_BIDS), _menu()])
+
+
+def balance_keyboard(*, filled: bool) -> InlineKeyboardMarkup:
+    clear = [_button("🗑 Сбросить", f"{CALLBACK_BIDS_BALANCE}:clear")] if filled else []
+    return cancel_keyboard(CALLBACK_BIDS_COSTS, clear)
+
+
+def bulk_confirm_keyboard(count: int, *, can_go: bool) -> InlineKeyboardMarkup:
+    back = _button(BACK, f"{CALLBACK_TODO_PREFIX}0")
+    if not can_go:
+        return _markup([_button("⚡ Автопилот", CALLBACK_AUTOPILOT)], [back, _menu()])
+    return _markup([_button(f"⚡ Отправить: {count}", f"{CALLBACK_BULK}:go")], [back, _menu()])
+
+
+def bulk_progress_keyboard() -> InlineKeyboardMarkup:
+    return _markup([_button("⏹ Остановить", f"{CALLBACK_BULK}:stop")])
+
+
+def bulk_summary_keyboard() -> InlineKeyboardMarkup:
+    return _markup([_button("🎯 Без отклика", f"{CALLBACK_TODO_PREFIX}0"), _menu()])
 
 
 # --- Categories ---

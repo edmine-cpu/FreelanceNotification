@@ -5,6 +5,7 @@ import html
 import re
 import time
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from app import autopilot
@@ -135,6 +136,8 @@ def submit_error(exc: Exception) -> str:
                 "и нажми «Повторить отправку».")
     if reason == "limit":
         return "дневной лимит откликов исчерпан. Его можно поднять: Автопилот → Лимит."
+    if reason == "gap":
+        return f"{exc}. Допиши текст и отправь на бирже сам."
     return str(exc)
 
 
@@ -254,7 +257,8 @@ def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str
 
 def format_main(*, categories: int, muted: int, active: bool, pause_until: float | None = None,
                 pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
-                todo: int | None = None, ai_on: bool = True, now: float | None = None) -> str:
+                todo: int | None = None, ai_on: bool = True, now: float | None = None,
+                balance: dict | None = None) -> str:
     """pilot is None for a subscriber: the screen then has no bid lines."""
     now = time.time() if now is None else now
     if not active:
@@ -276,9 +280,16 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
         lines.append(f"📨 Сегодня отправлено: <b>{sent_today} из {pilot.daily_limit}</b>")
     if todo is not None:
         lines.append(f"🎯 Без отклика: <b>{todo}</b>")
+    if balance is not None:
+        lines.append(f"💳 Баланс API: <b>{balance_text(balance)}</b>"
+                     + ("" if balance["left"] is not None or balance["empty"] else " · «Отклики» → «Расходы»"))
     if muted:
         lines.append(f"🔕 Без уведомлений: {categories_count(muted)}")
     warnings = []
+    if balance is not None and balance["empty"]:
+        warnings.append("⚠️ На счёте Anthropic закончились деньги: фильтр и отклики не работают. Пополни баланс.")
+    elif balance is not None and balance["left"] is not None and balance["left"] <= 0:
+        warnings.append("⚠️ По моим подсчётам баланс API на нуле. Сверь его в консоли Anthropic.")
     if not ai_on:
         warnings.append("⚠️ ИИ отключён на сервере: фильтр и отклики не работают.")
     elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
@@ -504,6 +515,115 @@ def format_report(title: str, report: str) -> str:
 
 STATS_TITLE = "📊 <b>Статистика откликов</b>"
 COSTS_TITLE = "💳 <b>Расходы на ИИ</b>"
+
+# --- API balance: entered by the owner, the bot subtracts what it spends ---
+
+LOW_BALANCE = Decimal("1")
+BALANCE_BAD = "⚠️ Не понял сумму. Пришли число в долларах, например 25 или 12.50."
+
+
+def balance_text(balance: dict) -> str:
+    """The balance in a few words, for the main screen."""
+    if balance["empty"]:
+        return "закончился"
+    if balance["left"] is None:
+        return "не указан"
+    left = max(balance["left"], Decimal(0))
+    return f"≈ ${left:.2f}" + (" · мало" if left < LOW_BALANCE else "")
+
+
+def _balance_details(balance: dict | None, tz: str | None) -> list[str]:
+    if balance is None:
+        return []
+    lines = [f"Баланс API: <b>{balance_text(balance)}</b>"]
+    if balance["left"] is not None:
+        try:
+            when = datetime.fromtimestamp(balance["since"], ZoneInfo(tz or "Europe/Kyiv")).strftime("%d.%m %H:%M")
+        except Exception:
+            when = time.strftime("%d.%m %H:%M", time.localtime(balance["since"]))
+        lines.append(f"Указан ${balance['start']:.2f} {when}, с тех пор потрачено ${balance['spent']:.2f}.")
+    return lines
+
+
+def format_costs(report: str, balance: dict | None, tz: str | None, notice: str = "") -> str:
+    head = [notice, ""] if notice else []
+    details = _balance_details(balance, tz)
+    return "\n".join([*head, COSTS_TITLE, *([""] + details if details else []), "",
+                      html.escape(_clip_units(report, 3300))])
+
+
+def format_balance_input(balance: dict | None, tz: str | None, error: str = "") -> str:
+    lines = [error, ""] if error else []
+    lines += ["💳 <b>Баланс API</b>",
+              "Anthropic не отдаёт баланс программам, поэтому я веду его сам: ты присылаешь остаток "
+              "из консоли Anthropic (раздел Billing), а я вычитаю всё, что трачу на фильтр и отклики. "
+              "После пополнения пришли новый остаток.",
+              "Считаю только расходы этого бота: если ключ используется где-то ещё, сверяй с консолью.",
+              "", *_balance_details(balance, tz), "",
+              "Пришли сумму в долларах. Например: <code>25</code> или <code>12.50</code>"]
+    return "\n".join(lines)
+
+
+# --- One button: bid on every project without a bid ---
+
+BULK_ITEMS = 8
+
+
+def format_bulk_confirm(count: int, sent_today: int | None, limit: int) -> str:
+    lines = ["⚡ <b>Откликнуться на все</b>",
+             f"Без отклика: <b>{count}</b> "
+             + plural(count, "подходящий проект", "подходящих проекта", "подходящих проектов")]
+    left = None if sent_today is None else max(0, limit - sent_today)
+    if left is not None:
+        lines.append(f"Лимит на сегодня: осталось <b>{left} из {limit}</b>")
+    lines.append("")
+    if left == 0:
+        lines.append("Лимит на сегодня исчерпан. Поднять его можно в «Автопилот» → «Лимит».")
+    else:
+        lines.append("На каждый проект подготовлю отклик и сразу отправлю. Отклик без цены и срока "
+                     "или с незаполненным местом не отправляю: покажу его в итоге.")
+    return "\n".join(lines)
+
+
+def format_bulk_progress(number: int, total: int, sent: int, title: str) -> str:
+    return (f"⚡ <b>Откликаюсь на все</b> · {number} из {total}\n"
+            f"Отправлено: <b>{sent}</b>\n\n"
+            f"Сейчас: {html.escape(_clip(title, 90))}")
+
+
+def bulk_stop_reason(exc: Exception) -> str:
+    """Why the whole pass ends, not just one bid."""
+    if getattr(exc, "reason", "") == "limit":
+        return "дневной лимит откликов исчерпан. Поднять его можно в «Автопилот» → «Лимит»."
+    return f"{exc} Открой браузер на сервере, войди в аккаунт и запусти ещё раз."
+
+
+def _bulk_items(items: list[tuple[Project, str]]) -> list[str]:
+    lines = [f'• <a href="{html.escape(project.url, quote=True)}">{html.escape(_clip(project.title, 60))}</a>'
+             + (f": {html.escape(_clip(reason, 120))}" if reason else "")
+             for project, reason in items[:BULK_ITEMS]]
+    if len(items) > BULK_ITEMS:
+        lines.append(f"… и ещё {len(items) - BULK_ITEMS}")
+    return lines
+
+
+def format_bulk_summary(*, sent: int, needs: list[tuple[Project, str]], failed: list[tuple[Project, str]],
+                        skipped: int = 0, stopped: str = "", left: int = 0) -> str:
+    lines = ["⚡ <b>Отклики отправлены</b>" if sent else "⚡ <b>Ни один отклик не ушёл</b>",
+             f"✅ Отправлено: <b>{sent}</b>"]
+    if needs:
+        lines += ["", f"✍️ Нужен ты: <b>{len(needs)}</b>", *_bulk_items(needs)]
+    if failed:
+        lines += ["", f"⚠️ Не получилось: <b>{len(failed)}</b>", *_bulk_items(failed)]
+    if skipped:
+        lines += ["", f"⏭ Отклик уже был: {skipped}"]
+    if stopped:
+        lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
+        if left:
+            lines.append(f"Не дошёл до {left} " + plural(left, "проекта", "проектов", "проектов") + ".")
+    if needs or failed:
+        lines += ["", "Эти проекты остались в «Без отклика»."]
+    return "\n".join(lines)
 
 # --- Profile and bid style ---
 

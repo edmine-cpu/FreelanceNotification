@@ -22,7 +22,17 @@ from app.ai.pricing import _STEPS, round_up
 log = logging.getLogger(__name__)
 
 BID_FORM = "form#world_safe_bid_form, form#addbid"
-_GAP_RE = re.compile(r"\{(?:price|deadline|case)\}|\[[^\]\n]+\]")
+# Anything that reads as "to be filled in": a template token, a bracketed note
+# for the author, an angle-bracket placeholder, a run of underscores or X's.
+_LETTER = "A-Za-zА-Яа-яЁёІіЇїЄєҐґ"
+_GAP_RE = re.compile(
+    r"\{[^{}\n]{0,60}\}"
+    r"|\[[^\]\n]*\]"
+    rf"|<[{_LETTER}](?:[^<>\n]{{0,40}}[{_LETTER}])?>"
+    r"|_{3,}|\.{5,}|(?<![\w:-])[XХ]{3,}(?![\w:-])"
+    r"|(?i:\b(?:TODO|TBD|lorem\s+ipsum|client_name|project_title|your\s+name|ваше\s+имя|ваше\s+ім'я)\b)"
+)
+_MIN_COMMENT = 20
 # The model wrote a refusal or a moral objection instead of a bid.
 _REFUSAL_RE = re.compile(
     r"(?i)\b(?:не\s+(?:могу|можу|буду|стану|готов\w*)\s+(?:вам\s+)?(?:с\s+этим\s+|з\s+цим\s+)?"
@@ -36,7 +46,7 @@ _CHALLENGE_TITLES = ("один момент", "just a moment", "attention requir
 
 
 class BidSubmitError(Exception):
-    """reason: session, unavailable, rejected, currency, limit or failed."""
+    """reason: session, unavailable, rejected, currency, limit, gap or failed."""
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
@@ -61,6 +71,8 @@ def bid_gap(result: dict) -> str:
         return "в отклике есть строка [ ] для кейса"
     if quote.get("tier") == "omit" or not quote.get("amount") or not quote.get("deadline"):
         return "у отклика нет цены и срока"
+    if len(result.get("rendered", "").strip()) < _MIN_COMMENT:
+        return "текст отклика пустой"
     if _GAP_RE.search(result.get("rendered", "")):
         return "в отклике есть незаполненное место"
     if _REFUSAL_RE.search(result.get("rendered", "")):
@@ -68,7 +80,25 @@ def bid_gap(result: dict) -> str:
     return ""
 
 
+def order_problem(order: BidOrder) -> str:
+    """The last check before the browser: what makes this order unfit to send."""
+    comment = order.comment.strip()
+    if len(comment) < _MIN_COMMENT:
+        return "текст отклика пустой или слишком короткий"
+    if _GAP_RE.search(comment):
+        return "в отклике есть незаполненное место"
+    if _REFUSAL_RE.search(comment):
+        return "текст похож на отказ ИИ, а не на отклик"
+    if order.amount <= 0 or order.days <= 0 or not order.currency:
+        return "у отклика нет цены или срока"
+    return ""
+
+
 def order_from_bid(url: str, result: dict) -> BidOrder:
+    """Only a complete bid becomes an order: every sender goes through here."""
+    gap = bid_gap(result)
+    if gap:
+        raise BidSubmitError("gap", gap)
     quote = result["quote"]
     return BidOrder(
         url=url,
@@ -136,6 +166,9 @@ class BrowserBidder:
         filled and photographed, but not sent. daily_limit overrides the
         default cap for this call (the owner's own setting from the bot)."""
         limit = self._daily_limit if daily_limit is None else daily_limit
+        problem = order_problem(order)
+        if problem:
+            raise BidSubmitError("gap", problem)
         async with self._lock:
             day = time.strftime("%Y-%m-%d")
             if dry_run_screenshot is None and self._sent.get(day, 0) >= limit:
@@ -233,6 +266,10 @@ class BrowserBidder:
         await form.locator("textarea[name=comment]").fill(order.comment)
         await form.locator("input[name=amount]").fill(_plain(amount))
         await form.locator("input[name=days_to_deliver]").fill(str(order.days))
+        # The site may clear or reject a field: never press "send" on an empty one.
+        for selector in ("textarea[name=comment]", "input[name=amount]", "input[name=days_to_deliver]"):
+            if not (await form.locator(selector).input_value()).strip():
+                raise BidSubmitError("failed", "Форма отклика заполнилась не полностью, отправку отменил.")
         if dry_run_screenshot is not None:
             await page.screenshot(path=str(dry_run_screenshot))
             log.info("dry run: bid form filled for %s (%s %s, %s days)", order.url, _plain(amount), currency, order.days)

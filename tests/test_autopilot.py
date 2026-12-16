@@ -232,7 +232,7 @@ class DailyCounterTests(unittest.IsolatedAsyncioTestCase):
             profile = Path(tmp) / "freelancehunt"
             (profile / "Default").mkdir(parents=True)
             (profile / "Default" / "Cookies").write_text("x")
-            order = BidOrder(URL, "text", Decimal("300"), "USD", 4)
+            order = BidOrder(URL, "Здравствуйте. Сделаю бота за неделю.", Decimal("300"), "USD", 4)
 
             async def submit(bidder, **kwargs):
                 with patch.object(BrowserBidder, "_run", AsyncMock()), \
@@ -249,6 +249,7 @@ class DailyCounterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raised.exception.reason, "limit")
             await submit(restarted, daily_limit=3)
             self.assertEqual(restarted.sent_today(), 3)
+
 
 
 if __name__ == "__main__":

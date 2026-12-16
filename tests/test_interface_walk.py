@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -71,7 +72,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
 
         async def transport(request):
             payload = json.loads(request.content)
-            data = {"prose": "Сделаю <быстро> & аккуратно"}
+            data = {"prose": "Сделаю быстро & аккуратно, если a < b"}
             if "scope_tier" in payload["output_config"]["format"]["schema"]["properties"]:
                 data["scope_tier"] = "8"
             return response(json.dumps(data, ensure_ascii=False))
@@ -173,7 +174,8 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
             "tap ap:pause", "tap ap:pause:60", "tap ap", "tap ap:resume", "tap ap:unblock", "say /autopilot",
             # bids
             "tap bids", "tap bids:stats", "tap bids:cost", "tap todo:0", "say /todo", "say /bid_stats",
-            "say /ai_usage",
+            "say /ai_usage", "tap bids:bal", "say много", "say $25,5", "tap bids:bal", "tap bids:cost",
+            "tap start", "tap bulk", "tap todo:0", "tap bulk:stop",
             # pause
             "tap pause", "tap pause:180", "tap start", "tap resume", "say /pause", "say /stop", "tap resume",
             # buttons of the previous interface
@@ -189,6 +191,44 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("autopilot_off_skills", prefs)
         self.assertTrue(await self.owner.store.is_active())
         self.assertEqual(await self.owner.store.skill_ids([]), [180, 99, 22])
+        self.assertEqual(prefs["api_balance"], "25.50")
+
+    async def test_balance_is_entered_once_and_shown_on_the_main_screen(self):
+        requests = await self.feed(AI_OWNER_ID, text="/menu")
+        self.assertIn("Баланс API: <b>не указан</b>", requests[0].text)
+        await self.walk(AI_OWNER_ID, ["tap bids:bal", "say 10"])
+        await self.walk(AI_OWNER_ID, ["tap gen:42"])  # one paid request: 100 in, 50 out on claude-opus-5-5
+        requests = await self.feed(AI_OWNER_ID, callback="start")
+        self.assertIn("Баланс API: <b>≈ $10.00</b>", requests[0].text)
+        self.assertEqual(self.store.spent_since(0), Decimal("0.0014"))
+        requests = await self.feed(AI_OWNER_ID, callback="bids:cost")
+        self.assertIn("Указан $10.00", requests[0].text)
+        await self.walk(AI_OWNER_ID, ["tap bids:bal:clear"])
+        self.assertNotIn("api_balance", await self.owner.store.prefs())
+
+    async def test_one_button_bids_on_every_project_without_a_bid(self):
+        from app.telegram.handlers import ai_actions
+        requests = await self.walk(AI_OWNER_ID, ["tap todo:0"])
+        self.assertIn("bulk", [b.callback_data for r in requests if getattr(r, "reply_markup", None)
+                               for row in r.reply_markup.inline_keyboard for b in row])
+        before = len(self.session.requests)
+        await self.walk(AI_OWNER_ID, ["tap bulk"])
+        self.assertIn("Без отклика: <b>2</b>", self.session.requests[-1].text)
+        self.bidder.submit.assert_not_awaited()
+        before = len(self.session.requests)
+        await self.walk(AI_OWNER_ID, ["tap bulk:go"])
+        await ai_actions._BULK[AI_OWNER_ID]["task"]
+        self.assertEqual(self.bidder.submit.await_count, 2)
+        self.assertEqual(ai_actions._BULK, {})
+        done = self.session.requests[before:]
+        self.check("bulk:go", done)
+        summary = [r for r in done if r.__api_method__ == "sendMessage"][-1]
+        self.assertIn("Отправлено: <b>2</b>", summary.text)
+        self.assertEqual(done[-1].__api_method__, "deleteMessage")
+        # Nothing is left, so the next press has nothing to send.
+        await self.walk(AI_OWNER_ID, ["tap bulk"])
+        self.assertTrue(any("Всё разобрано" in (getattr(r, "text", "") or "") for r in self.session.requests[-2:]))
+        self.assertEqual(self.bidder.submit.await_count, 2)
 
     async def test_owner_bid_goes_through_every_state_in_one_message(self):
         await self.walk(AI_OWNER_ID, [
@@ -196,7 +236,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
             "tap gen:42", "tap regen:42:" + "x", "tap open:43:a0", "tap cgen:43:a0", "tap cgenplace:42:t0",
         ])
         texts = [getattr(r, "text", "") or "" for r in self.session.requests]
-        self.assertTrue(any("Черновик готов" in text and "&lt;быстро&gt; &amp; аккуратно" in text for text in texts))
+        self.assertTrue(any("Черновик готов" in text and "быстро &amp; аккуратно, если a &lt; b" in text for text in texts))
         self.assertTrue(any("Отклик готовлю ниже" in text for text in texts))
         self.assertTrue(any("Отклик отправлен" in text for text in texts))
         self.bidder.submit.assert_awaited_once()

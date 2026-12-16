@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 @router.message(CommandStart())
 async def handle_start(
-    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None,
+    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None, ai_store=None,
 ) -> None:
     await state.clear()
     await store.set_active(True)
@@ -29,16 +29,17 @@ async def handle_start(
         await common.send_panel(message, store, views.welcome_view(settings), keep_command=True)
     else:
         await common.send_panel(
-            message, store, await common.main_view(settings, store, bidder, message.chat.id))
+            message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store))
     log.info("sent the main screen to chat %s", message.chat.id)
 
 
 @router.message(Command("menu", "help", "settings", "cancel"))
 async def handle_menu(
-    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None,
+    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None, ai_store=None,
 ) -> None:
     await state.clear()
-    await common.send_panel(message, store, await common.main_view(settings, store, bidder, message.chat.id))
+    await common.send_panel(
+        message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store))
 
 
 handle_help = handle_settings = handle_menu
@@ -53,13 +54,13 @@ async def handle_stop(message: Message, store: StateStore, state: FSMContext) ->
 
 @router.message(Command("pause"))
 async def handle_pause(
-    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None,
+    message: Message, settings: Settings, store: StateStore, state: FSMContext, bidder=None, ai_store=None,
 ) -> None:
     await state.clear()
     if await store.is_active():
         view = (formatting.PAUSE_SCREEN, keyboards.pause_keyboard())
     else:
-        view = await common.main_view(settings, store, bidder, message.chat.id)
+        view = await common.main_view(settings, store, bidder, message.chat.id, ai_store)
     await common.send_panel(message, store, view)
 
 

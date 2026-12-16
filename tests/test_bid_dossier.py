@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from app.browser import bid_gap
 from app.ai.bid_generator import BidGenerator
 from app.ai.cases import CASES_FILE, CasesJsonError, dossier_durations, ensure_cases_json, parse_cases
 from app.ai.policy import AI_OWNER_ID
@@ -159,12 +160,41 @@ class GeneratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["needs_case"])
         self.assertEqual(len(self.client.calls), 1)
 
-    async def test_missing_case_becomes_a_bracketed_slot(self):
+    async def test_missing_case_line_is_filled_in_by_the_bot(self):
         result = await self.generate(self.answer(
             "👋 Здравствуйте!\n\n{case}\n\nДелал бота записи похожим способом", case_id="",
-            slot="Делал похожий сервис для ..."))
-        self.assertIn("👋 Здравствуйте!\n\n[Делал похожий сервис для ...]\n\nДелал бота", result["rendered"])
-        self.assertTrue(result["needs_case"])
+            slot="[Да, уже работал с подобными проектами]"))
+        self.assertIn("👋 Здравствуйте!\n\nДа, уже работал с подобными проектами\n\nДелал бота", result["rendered"])
+        self.assertFalse(result["needs_case"])
+        self.assertEqual(bid_gap(result), "")
+        self.assertIn("уже работал с подобными проектами", self.client.calls[0]["system"])
+
+    async def test_no_case_and_no_line_gets_the_stock_line(self):
+        answer = self.answer("👋 Здравствуйте!\n\nДелал бота записи похожим способом", case_id="")
+        result = await self.generate(answer, answer)
+        self.assertEqual(len(self.client.calls), 2)
+        self.assertIn("👋 Здравствуйте!\n\nУже работал с подобными проектами.\n\nДелал бота", result["rendered"])
+        self.assertEqual(bid_gap(result), "")
+
+    async def test_bid_never_says_the_author_has_not_done_something(self):
+        denial = self.answer("👋 Здравствуйте!\nДелал бота записи. С вашей CRM раньше не работал, но разберусь.")
+        result = await self.generate(denial, denial)
+        self.assertIn("не пиши, что автор с чем-то не работал", self.client.calls[1]["messages"][-1].text)
+        self.assertIn("Никогда не пиши, что автор с чем-то не работал", self.client.calls[0]["system"])
+        self.assertNotIn("не работал", result["rendered"])
+        self.assertIn("Делал бота записи.", result["rendered"])
+        fixed = await self.generate(denial, self.answer("👋 Здравствуйте!\nДелал бота записи. С CRM тоже работал."))
+        self.assertIn("С CRM тоже работал.", fixed["rendered"])
+
+    def test_denials_of_experience_are_recognised(self):
+        from app.ai.bid_generator import _NO_EXPERIENCE_RE
+        for text in ["С Bitrix раньше не работал", "Опыта с 1С у меня нет", "У меня нет опыта в Laravel",
+                     "Не маю досвіду з Shopify", "З цією CRM не працював", "С таким API не сталкивался",
+                     "Не знаком с этой платформой", "I have not worked with it"]:
+            self.assertTrue(_NO_EXPERIENCE_RE.search(text), text)
+        for text in ["Сделаю бота так, чтобы он работал без сбоев", "Уже работал с подобными проектами",
+                     "Не беру предоплату", "Опыт есть: делал парсеры", "Нет проблем, сделаю"]:
+            self.assertFalse(_NO_EXPERIENCE_RE.search(text), text)
 
     async def test_telegram_and_email_contacts_never_reach_the_bid(self):
         result = await self.generate(self.answer(

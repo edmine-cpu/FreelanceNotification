@@ -6,6 +6,8 @@ import json
 import logging
 import re
 import time
+import uuid
+from decimal import Decimal, InvalidOperation
 
 import httpx
 from aiogram import F, Router
@@ -13,6 +15,7 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from app import autopilot
@@ -28,6 +31,7 @@ from app.projects import Project
 from .. import formatting, keyboards, views
 from ..bid_status import FULL_NOTICE, bid_placed
 from . import common
+from .callbacks import _edit_menu_from_state, _remember_menu_message
 from .common import OWNER_ONLY, PLACING, render
 
 router = Router(name="ai_actions")
@@ -280,21 +284,50 @@ def _stats_view(ai_store: AIStore, user_id: int) -> views.View:
             keyboards.report_keyboard(keyboards.CALLBACK_BIDS_STATS))
 
 
-def _costs_view(ai_store: AIStore, settings: Settings, user_id: int) -> views.View:
-    return (formatting.format_report(formatting.COSTS_TITLE, ai_store.report(user_id, settings.ai_cost_timezone)),
-            keyboards.report_keyboard(keyboards.CALLBACK_BIDS_COSTS))
+class BalanceFlow(StatesGroup):
+    awaiting = State()
+
+
+async def _costs_view(ai_store: AIStore, settings: Settings, store: StateStore, user_id: int,
+                      notice: str = "") -> views.View:
+    tz = settings.ai_cost_timezone
+    balance = common.balance_info(await store.prefs(), ai_store)
+    return formatting.format_costs(ai_store.report(user_id, tz), balance, tz, notice), keyboards.costs_keyboard()
+
+
+async def _balance_view(ai_store: AIStore, settings: Settings, store: StateStore, error: str = "") -> views.View:
+    balance = common.balance_info(await store.prefs(), ai_store)
+    return (formatting.format_balance_input(balance, settings.ai_cost_timezone, error),
+            keyboards.balance_keyboard(filled=bool(balance) and balance["left"] is not None))
+
+
+def _money(raw: str) -> Decimal | None:
+    """"$12,50" -> 12.50; None when it is not a sane amount of dollars."""
+    try:
+        value = Decimal(raw.replace("$", "").replace(" ", "").replace(",", "."))
+    except InvalidOperation:
+        return None
+    return value.quantize(Decimal("0.01")) if value.is_finite() and 0 <= value <= 100_000 else None
 
 
 @router.callback_query(F.data.regexp(r"^bids(:|$)"))
 async def bids_section(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
-                       bidder: BrowserBidder | None = None):
+                       state: FSMContext, bidder: BrowserBidder | None = None):
     if not await _guard(callback, need_generator=False):
         return
+    await state.clear()
     user_id = callback.from_user.id
     if callback.data == keyboards.CALLBACK_BIDS_STATS:
         view = _stats_view(ai_store, user_id)
     elif callback.data == keyboards.CALLBACK_BIDS_COSTS:
-        view = _costs_view(ai_store, settings, user_id)
+        view = await _costs_view(ai_store, settings, store, user_id)
+    elif callback.data == keyboards.CALLBACK_BIDS_BALANCE:
+        await state.set_state(BalanceFlow.awaiting)
+        await _remember_menu_message(callback, state)
+        view = await _balance_view(ai_store, settings, store)
+    elif callback.data == keyboards.CALLBACK_BIDS_BALANCE + ":clear":
+        await store.update_prefs(api_balance=None, api_balance_at=None)
+        view = await _costs_view(ai_store, settings, store, user_id, "Сбросил.")
     else:
         view = _bids_view(settings, await autopilot.load(store, settings, bidder), bidder, user_id)
     await common.edit(callback, *view)
@@ -308,7 +341,26 @@ async def usage_command(message: Message, settings: Settings, store: StateStore,
     if not _identity(message):
         await message.answer(OWNER_ONLY)
         return
-    await common.send_panel(message, store, _costs_view(ai_store, settings, message.from_user.id))
+    await common.send_panel(message, store, await _costs_view(ai_store, settings, store, message.from_user.id))
+
+
+@router.message(BalanceFlow.awaiting)
+async def balance_message(message: Message, settings: Settings, store: StateStore, ai_store: AIStore,
+                          state: FSMContext):
+    """The owner's answer to "what is the balance in the console?"."""
+    if not _identity(message):
+        await state.clear()
+        return
+    value = _money((message.text or "").strip())
+    await common.delete(message)
+    if value is None:
+        await _edit_menu_from_state(message, state,
+                                    *await _balance_view(ai_store, settings, store, formatting.BALANCE_BAD))
+        return
+    await store.update_prefs(api_balance=str(value), api_balance_at=time.time())
+    view = await _costs_view(ai_store, settings, store, message.from_user.id, "Сохранил.")
+    await _edit_menu_from_state(message, state, *view)
+    await state.clear()
 
 
 @router.message(Command("bid_stats"))
@@ -428,6 +480,141 @@ async def generate_and_place(callback: CallbackQuery, settings: Settings, store:
 
 TODO_LIMIT = 60
 TODO_LABEL = "🎯 Без отклика"
+
+# --- One button: bid on every matching project that has no bid yet ---
+
+# user -> the pass that is running now ({"stop": bool, "task": Task}).
+_BULK: dict[int, dict] = {}
+# user -> the projects the confirmation screen counted, so "go" sends exactly those.
+_BULK_PLAN: dict[int, list[Project]] = {}
+_BULK_AI_FAILS = 3  # AI failures in a row that end the pass
+_NO_FILTER = "Фильтр ИИ выключен, поэтому списка подходящих проектов нет."
+
+
+@router.callback_query(F.data.regexp(r"^bulk(:|$)"))
+async def bulk_bids(callback: CallbackQuery, settings: Settings, store: StateStore,
+                    bid_generator: BidGenerator | None, ai_store: AIStore, state: FSMContext,
+                    bidder: BrowserBidder | None = None, source: FreelancehuntSource | None = None,
+                    screener=None):
+    if not await _guard(callback, bid_generator):
+        return
+    await state.clear()
+    user_id = callback.from_user.id
+    action = callback.data.partition(":")[2]
+    run = _BULK.get(user_id)
+    if action == "stop":
+        if run:
+            run["stop"] = True
+        await callback.answer("Остановлюсь после текущего отклика." if run else "Уже остановлено.")
+        return
+    if run:
+        await callback.answer(_BUSY, show_alert=True)
+        return
+    if bidder is None or screener is None:
+        await callback.answer(_NO_BROWSER if bidder is None else _NO_FILTER, show_alert=True)
+        return
+    projects = _BULK_PLAN.pop(user_id, None) if action == "go" else None
+    if projects is None:
+        await callback.answer("Проверяю проекты…")
+        projects = await _todo_projects(user_id, settings, store, ai_store, source, screener)
+        common.remember_todo(user_id, len(projects))
+        if not projects:
+            await common.edit(callback, *views.projects_page_view(
+                [], 0, settings, label=TODO_LABEL, nav_prefix=keyboards.CALLBACK_TODO_PREFIX))
+            return
+    else:
+        await callback.answer("Начинаю…")
+    if action != "go":
+        _BULK_PLAN[user_id] = projects
+        pilot = await autopilot.load(store, settings, bidder)
+        sent_today = common.sent_today(bidder)
+        await common.edit(
+            callback, formatting.format_bulk_confirm(len(projects), sent_today, pilot.daily_limit),
+            keyboards.bulk_confirm_keyboard(len(projects),
+                                            can_go=sent_today is None or sent_today < pilot.daily_limit))
+        return
+    run = _BULK[user_id] = {"stop": False}
+    run["task"] = asyncio.create_task(_bulk_run(
+        callback.bot, user_id, callback.message.message_id, projects, run,
+        settings=settings, store=store, generator=bid_generator, ai_store=ai_store, bidder=bidder, source=source))
+
+
+async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project], run: dict, *,
+                    settings: Settings, store: StateStore, generator: BidGenerator, ai_store: AIStore,
+                    bidder: BrowserBidder, source) -> None:
+    """Prepare and post the bids one by one. A bid that is not complete is never
+    posted: it is listed in the summary for the owner."""
+    sent, skipped, ai_fails, stopped = 0, 0, 0, ""
+    needs: list[tuple[Project, str]] = []
+    failed: list[tuple[Project, str]] = []
+    run_id = uuid.uuid4().hex[:8]
+    progress = keyboards.bulk_progress_keyboard()
+    try:
+        for number, project in enumerate(projects, start=1):
+            if run["stop"]:
+                stopped = "ты нажал «Остановить»."
+                break
+            await render(bot, user_id, message_id,
+                         (formatting.format_bulk_progress(number, len(projects), sent, project.title), progress),
+                         fallback=False)
+            key = (user_id, project.id)
+            if key in PLACING or await bid_placed(ai_store, source, user_id, project):
+                skipped += 1
+                continue
+            PLACING.add(key)
+            try:
+                try:
+                    result = await generator.generate_bid(project, operation_id=f"bulk:{run_id}:{project.id}")
+                except (BidGenerationError, QuotaExceededError) as exc:
+                    failed.append((project, str(exc)))
+                    ai_fails += 1
+                    if ai_fails >= _BULK_AI_FAILS:
+                        stopped = "ИИ не ответил несколько раз подряд."
+                        break
+                    continue
+                ai_fails = 0
+                gap = bid_gap(result)
+                if gap:
+                    needs.append((project, gap))
+                    continue
+                pilot = await autopilot.load(store, settings, bidder)
+                try:
+                    await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
+                except BidSubmitError as exc:
+                    if exc.reason in {"limit", "session"}:
+                        stopped = formatting.bulk_stop_reason(exc)
+                        break
+                    failed.append((project, formatting.submit_error(exc)))
+                    continue
+                ai_store.mark_bid_sent(user_id, project.id)
+                common.bid_sent_now(user_id)
+                sent += 1
+                if pilot.blocked:
+                    await store.update_prefs(autopilot_blocked=None)
+            finally:
+                PLACING.discard(key)
+    except Exception:
+        log.exception("the bulk bid pass failed")
+        stopped = "внутренняя ошибка, попробуй ещё раз."
+    finally:
+        _BULK.pop(user_id, None)
+    left = len(projects) - sent - skipped - len(needs) - len(failed)
+    view = (formatting.format_bulk_summary(sent=sent, needs=needs, failed=failed, skipped=skipped,
+                                           stopped=stopped, left=left if stopped else 0),
+            keyboards.bulk_summary_keyboard())
+    # A new message, so the result arrives with a sound; the progress one goes away.
+    try:
+        summary = await bot.send_message(chat_id=user_id, text=view[0], reply_markup=view[1],
+                                         parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramAPIError:
+        log.exception("could not send the bulk bid summary")
+        await render(bot, user_id, message_id, view, fallback=False)
+        return
+    await store.update_prefs(panel_id=summary.message_id)
+    try:
+        await bot.delete_message(chat_id=user_id, message_id=message_id)
+    except TelegramAPIError:
+        pass
 
 
 async def _todo_view(user_id: int, page: int, settings: Settings, store: StateStore, ai_store: AIStore,

@@ -59,8 +59,13 @@ class AnthropicClient:
             request_id = response.headers.get("request-id", "")
             if response.status_code != 200:
                 status = response.status_code
-                self.store.record(attempt, status=f"http_{status}", model=self.model,
+                # The only thing read from an error body: is the account out of money.
+                no_credit = status in {400, 402, 403} and "credit balance" in response.text.lower()
+                self.store.record(attempt, status="no_credit" if no_credit else f"http_{status}", model=self.model,
                                   request_id=request_id, rejected=400 <= status < 500)
+                if no_credit:
+                    self._blocked_until = time.time() + 300
+                    raise LLMError("На счёте Anthropic закончились деньги. Пополни баланс в консоли Anthropic.")
                 delay = retry_after(response)
                 if status in {429, 500, 502, 503, 504, 529} and attempt_number == 0 and delay <= 30:
                     await asyncio.sleep(delay)

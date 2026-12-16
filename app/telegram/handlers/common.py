@@ -2,6 +2,7 @@
 
 import logging
 import time
+from decimal import Decimal
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
@@ -45,6 +46,21 @@ def bid_sent_now(user_id: int) -> None:
     saved = _TODO.get(user_id)
     if saved and saved[1] > 0:
         _TODO[user_id] = (saved[0], saved[1] - 1)
+
+
+def balance_info(prefs: dict, ai_store) -> dict | None:
+    """The API balance as the bot knows it. Anthropic has no balance endpoint,
+    so it is the amount the owner entered minus what the bot spent since.
+    left is None until the owner enters it; empty: the API refused for lack of money."""
+    if ai_store is None:
+        return None
+    try:
+        start, since = Decimal(str(prefs["api_balance"])), float(prefs["api_balance_at"])
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return {"left": None, "empty": ai_store.out_of_credit()}
+    spent = ai_store.spent_since(since)
+    return {"left": start - spent, "start": start, "spent": spent, "since": since,
+            "empty": ai_store.out_of_credit(since)}
 
 
 def is_owner(event: CallbackQuery | Message) -> bool:
@@ -114,7 +130,7 @@ async def show(event: CallbackQuery | Message, store: StateStore, view: views.Vi
         await send_panel(event, store, view)
 
 
-async def main_view(settings: Settings, store: StateStore, bidder, user_id: int) -> views.View:
+async def main_view(settings: Settings, store: StateStore, bidder, user_id: int, ai_store=None) -> views.View:
     prefs = await store.prefs()
     active = await store.is_active()
     owner = ai_allowed(user_id)
@@ -127,6 +143,7 @@ async def main_view(settings: Settings, store: StateStore, bidder, user_id: int)
         pilot=await autopilot.load(store, settings, bidder) if owner else None,
         sent_today=sent_today(bidder) if owner else None,
         todo=todo_count(user_id) if owner else None,
+        balance=balance_info(prefs, ai_store) if owner and settings.ai_active else None,
     )
 
 

@@ -80,17 +80,17 @@ async def handle_hide(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == keyboards.CALLBACK_START)
 async def handle_start_menu(callback: CallbackQuery, settings: Settings, store: StateStore,
-                            state: FSMContext, bidder=None) -> None:
+                            state: FSMContext, bidder=None, ai_store=None) -> None:
     if not await ensure_allowed(callback, settings):
         return
     await state.clear()
-    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id))
+    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
     await callback.answer()
 
 
 @router.callback_query(F.data.regexp(r"^(pause(:\w+)?|resume)$"))
 async def handle_pause(callback: CallbackQuery, settings: Settings, store: StateStore,
-                       state: FSMContext, bidder=None) -> None:
+                       state: FSMContext, bidder=None, ai_store=None) -> None:
     if not await ensure_allowed(callback, settings):
         return
     await state.clear()
@@ -114,7 +114,7 @@ async def handle_pause(callback: CallbackQuery, settings: Settings, store: State
                 return
             await store.pause(time.time() + minutes * 60)
             notice = "Пауза: " + formatting.duration(minutes * 60)
-    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id))
+    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
     await callback.answer(notice)
 
 

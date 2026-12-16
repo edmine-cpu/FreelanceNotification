@@ -285,6 +285,18 @@ class AIStore:
         lines.append("\nУчтённый расход этого бота, без налогов и сторонних операций. Денежный порог не останавливает AI.")
         return "\n".join(lines)
 
+    def spent_since(self, since: float) -> Decimal:
+        """What this bot's requests cost from that moment on, for every user of the key."""
+        rows = self.db.execute("SELECT cost FROM usage WHERE created>=? AND cost IS NOT NULL", (since,)).fetchall()
+        return sum((Decimal(row[0]) for row in rows), Decimal(0))
+
+    def out_of_credit(self, since: float = 0) -> bool:
+        """The latest real request (after `since`) was refused because the account has no money."""
+        row = self.db.execute(
+            "SELECT status FROM usage WHERE status NOT IN ('local_cache','uncertain') AND created>=? "
+            "ORDER BY id DESC LIMIT 1", (since,)).fetchone()
+        return bool(row and row[0] == "no_credit")
+
     def claim_alerts(self, user_id: int, threshold: Decimal, tz: str, now: datetime | None = None):
         require_ai_access(user_id)
         if threshold <= 0:
