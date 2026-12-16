@@ -254,7 +254,8 @@ class NotifierLoop:
 
     async def _send_project(self, project: Project) -> bool:
         text = formatting.format_project_notification(
-            project, maybe_note=self._screen_notes.pop(project.id, None))
+            project, maybe_note=self._screen_notes.pop(project.id, None),
+            bid_placed=False if self._ai_allowed else None)
         try:
             message = await self._bot.send_message(
                 chat_id=self._settings.telegram_chat_id,
@@ -276,12 +277,13 @@ class NotifierLoop:
                 generator = self._bid_generator_factory()
             if generator is not None:
                 task = asyncio.create_task(
-                    self._auto_bid(generator, project, getattr(message, "message_id", None)))
+                    self._auto_bid(generator, project, getattr(message, "message_id", None), text))
                 _BACKGROUND.add(task)
                 task.add_done_callback(_BACKGROUND.discard)
         return True
 
-    async def _auto_bid(self, generator: BidGenerator, project: Project, reply_to: int | None) -> None:
+    async def _auto_bid(self, generator: BidGenerator, project: Project, reply_to: int | None,
+                        notification: str = "") -> None:
         """Generate the bid for a matching order and reply to its notification.
         With a signed-in browser a complete bid is also placed on Freelancehunt;
         otherwise it waits to be copied by hand."""
@@ -301,6 +303,7 @@ class NotifierLoop:
                             note += " Войдите в Freelancehunt заново через экран браузера на VPS."
                     else:
                         generator.store.mark_bid_sent(self._user_id, project.id)
+                        await self._mark_notification_placed(reply_to, notification)
                         await self._bot.send_message(
                             chat_id=self._settings.telegram_chat_id,
                             text="✅ <b>Отклик сделан</b>\n\n" + formatting.format_bid(result["rendered"]),
@@ -315,9 +318,22 @@ class NotifierLoop:
                 parse_mode="HTML",
                 reply_to_message_id=reply_to,
                 reply_markup=keyboards.regen_bid_keyboard(
-                    project.id, result["version"], needs_case=result.get("needs_case", False)),
+                    project.id, result["version"], needs_case=result.get("needs_case", False),
+                    can_place=not bid_gap(result)),
             )
         except BidGenerationError as exc:
             log.warning("auto bid skipped for project %s: %s", project.id, exc)
         except Exception:
             log.exception("auto bid failed for project %s", project.id)
+
+    async def _mark_notification_placed(self, message_id: int | None, text: str) -> None:
+        """Show the placed bid on the project's notification and drop its Generate button."""
+        if message_id is None or formatting.BID_NOT_PLACED not in text:
+            return
+        try:
+            await self._bot.edit_message_text(
+                chat_id=self._settings.telegram_chat_id, message_id=message_id,
+                text=text.replace(formatting.BID_NOT_PLACED, formatting.BID_PLACED),
+                reply_markup=keyboards.notification_keyboard(project_id="", ai_enabled=False))
+        except Exception:
+            log.warning("could not mark notification %s as placed", message_id)

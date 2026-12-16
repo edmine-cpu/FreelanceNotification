@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, Message
 from app.ai import BidGenerator, BidGenerationError
 from app.ai.policy import ACCESS_DENIED, ai_allowed
 from app.ai.store import AIStore
+from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid
 from app.config import Settings
 from app.llm import QuotaExceededError
 from app.source import FreelancehuntSource
@@ -29,6 +30,8 @@ _CHANGE = r"(?:пересч[иі]т|переоцен|зменш|збільш|и�
 _PRICE = r"\b(?:цен[ауые]|ценник\w*|стоимост\w*|бюджет\w*|час(?:а|ов|ы)?|срок\w*|цін[ауиі]|вартіст\w*|годин\w*|термін\w*|price|cost|hours?|deadline)\b"
 _REPRICE = re.compile(rf"(?is){_CHANGE}.{{0,60}}{_PRICE}|{_PRICE}.{{0,60}}{_CHANGE}|(?:дешевле|дороже|cheaper|more expensive)|{_CHANGE}.{{0,40}}(?:\d+\s*(?:USD|UAH|грн|доллар|долар|\$)|\$\s*\d+)")
 _PROJECT_LINK = re.compile(r"freelancehunt\.[a-z]+/(?:[a-z]{2}/)?project/(?:[^\s/]+/)?(\d+)\.html", re.I)
+# Projects whose bid is being posted now: a second click must not post it twice.
+_PLACING: set[tuple[int, str]] = set()
 _KEEP_PRICE = re.compile(rf"(?i)(?:не\s+(?:меняй|изменяй|пересчитывай|змінюй)\s+{_PRICE}|{_PRICE}\s+не\s+(?:меняй|изменяй|пересчитывай|змінюй))")
 
 
@@ -74,8 +77,9 @@ async def project_link(message: Message, store: StateStore, source: Freelancehun
                              else "Проект не найден на Freelancehunt.")
         return
     await store.add_manual_project(project)
-    await message.answer(formatting.format_project_notification(project),
-                         reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True))
+    placed = ai_store.bid_sent(message.from_user.id, project.id)
+    await message.answer(formatting.format_project_notification(project, bid_placed=placed),
+                         reply_markup=keyboards.project_detail_keyboard(project, ai_enabled=True, bid_placed=placed))
 
 
 @router.callback_query(F.data.startswith(keyboards.CALLBACK_GEN_PREFIX))
@@ -97,8 +101,7 @@ async def handle_generate(callback: CallbackQuery, settings: Settings, store: St
         return
     try:
         await callback.message.reply(formatting.format_bid(result["rendered"]), parse_mode="HTML",
-                                     reply_markup=keyboards.regen_bid_keyboard(
-                                         project.id, result["version"], needs_case=result.get("needs_case", False)))
+                                     reply_markup=bid_keyboard(project.id, result))
     except TelegramAPIError:
         log.warning("could not send cached bid for project %s", project.id)
         # The persisted result will be returned by the next Generate click.
@@ -203,6 +206,57 @@ async def bid_sent(callback: CallbackQuery, ai_store: AIStore):
         await callback.answer("Ставка не найдена в журнале", show_alert=True)
 
 
+def bid_keyboard(project_id: str, result: dict):
+    return keyboards.regen_bid_keyboard(project_id, result["version"], needs_case=result.get("needs_case", False),
+                                        can_place=not bid_gap(result))
+
+
+@router.callback_query(F.data.startswith(keyboards.CALLBACK_PLACE_PREFIX))
+async def place_bid(callback: CallbackQuery, settings: Settings, store: StateStore, ai_store: AIStore,
+                    bidder: BrowserBidder | None = None):
+    """Post the generated bid on Freelancehunt through the signed-in browser."""
+    if not await _guard(callback, need_generator=False):
+        return
+    user_id = callback.from_user.id
+    project_id, _, version = callback.data[len(keyboards.CALLBACK_PLACE_PREFIX):].partition(":")
+    result = ai_store.bid(user_id, project_id, version)
+    project = await _find_project(store, settings, project_id)
+    if not result or project is None:
+        await callback.answer("Ставка не найдена. Сгенерируйте её заново у проекта.", show_alert=True)
+        return
+    if bidder is None:
+        await callback.answer("Отправка через браузер выключена на сервере (FH_AUTO_SUBMIT).", show_alert=True)
+        return
+    if ai_store.bid_sent(user_id, project_id):
+        await callback.answer("Отклик по этому проекту уже сделан.", show_alert=True)
+        return
+    gap = bid_gap(result)
+    if gap:
+        await callback.answer(f"Нельзя отправить автоматически: {gap}.", show_alert=True)
+        return
+    key = (user_id, project_id)
+    if key in _PLACING:
+        await callback.answer("Отклик уже отправляется…")
+        return
+    _PLACING.add(key)
+    try:
+        await callback.answer("Оставляю отклик…")
+        try:
+            await bidder.submit(order_from_bid(project.url, result))
+        except BidSubmitError as exc:
+            hint = " Войдите в Freelancehunt заново через экран браузера на VPS." if exc.reason == "session" else ""
+            await callback.message.reply(f"⚠️ Отклик не отправлен: {exc}{hint}", parse_mode=None)
+            return
+        ai_store.mark_bid_sent(user_id, project_id)
+    finally:
+        _PLACING.discard(key)
+    try:
+        await callback.message.edit_text(formatting.BID_PLACED + "\n\n" + formatting.format_bid(result["rendered"]),
+                                         parse_mode="HTML", reply_markup=keyboards.hide_keyboard())
+    except TelegramAPIError:
+        await callback.message.answer(formatting.BID_PLACED, parse_mode="HTML")
+
+
 @router.message(Command("bid_stats"))
 async def bid_stats_command(message: Message, ai_store: AIStore, state: FSMContext):
     await state.clear()
@@ -264,8 +318,7 @@ async def _deliver(message, ai_store, revision, result):
     try:
         await message.bot.edit_message_text(chat_id=revision["user_id"], message_id=revision["target"],
             text=formatting.format_bid(result["rendered"]), parse_mode="HTML",
-            reply_markup=keyboards.regen_bid_keyboard(
-                revision["project_id"], result["version"], needs_case=result.get("needs_case", False)))
+            reply_markup=bid_keyboard(revision["project_id"], result))
     except TelegramAPIError as exc:
         if isinstance(exc, TelegramBadRequest) and "message is not modified" in str(exc):
             return

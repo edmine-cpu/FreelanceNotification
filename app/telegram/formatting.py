@@ -16,8 +16,14 @@ def _category_label(value: str) -> str:
     return value
 
 
-def format_project_notification(project: Project, maybe_note: str | None = None) -> str:
-    """maybe_note is set when the AI filter is unsure; "" means no reason given."""
+BID_PLACED = "✅ <b>Отклик сделан</b>"
+BID_NOT_PLACED = "✖️ Отклик не сделан"
+
+
+def format_project_notification(project: Project, maybe_note: str | None = None,
+                                bid_placed: bool | None = None) -> str:
+    """maybe_note is set when the AI filter is unsure; "" means no reason given.
+    bid_placed adds the bid status line (owner only); None leaves it out."""
     parts = [f'🆕 <a href="{html.escape(project.url, quote=True)}"><b>{html.escape(project.title)}</b></a>']
 
     if project.budget:
@@ -44,6 +50,8 @@ def format_project_notification(project: Project, maybe_note: str | None = None)
         parts.append(f"📂 {category}")
     if maybe_note is not None:
         parts.append("🤔 <i>Под вопросом" + (f": {html.escape(maybe_note)}" if maybe_note else "") + "</i>")
+    if bid_placed is not None:
+        parts.append(BID_PLACED if bid_placed else BID_NOT_PLACED)
     return "\n\n".join(parts)
 
 

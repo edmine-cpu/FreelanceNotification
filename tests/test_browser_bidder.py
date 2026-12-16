@@ -82,6 +82,11 @@ class AutoSubmitTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["text"].startswith("✅ <b>Отклик сделан</b>"))
         self.assertEqual(reply["reply_to_message_id"], 555)
         generator.store.mark_bid_sent.assert_called_once_with(AI_OWNER_ID, "1")
+        self.assertIn("Отклик не сделан", bot.send_message.await_args_list[0].kwargs["text"])
+        edited = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edited["message_id"], 555)
+        self.assertIn("Отклик сделан", edited["text"])
+        self.assertNotIn("не сделан", edited["text"])
 
     async def test_bid_with_gap_is_not_placed(self):
         bidder = Mock(submit=AsyncMock())
@@ -98,14 +103,42 @@ class AutoSubmitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Сессия Freelancehunt истекла", reply["text"])
         self.assertIn("Войдите", reply["text"])
         buttons = [b.callback_data for row in reply["reply_markup"].inline_keyboard for b in row]
-        self.assertIn("sent:1", buttons)
+        self.assertIn("place:1:v1", buttons)
         generator.store.mark_bid_sent.assert_not_called()
+        bot.edit_message_text.assert_not_awaited()
 
     async def test_other_users_never_submit(self):
         bidder = Mock(submit=AsyncMock())
         bot, _ = await self.run_core(result(), bidder, uid=101)
         bidder.submit.assert_not_awaited()
         self.assertEqual(bot.send_message.await_count, 1)
+        self.assertNotIn("Отклик", bot.send_message.await_args.kwargs["text"])
+
+
+class BidKeyboardTests(unittest.TestCase):
+    def callbacks(self, **kwargs):
+        from app.telegram import keyboards
+        return [b.callback_data for row in keyboards.regen_bid_keyboard("7", "v", **kwargs).inline_keyboard
+                for b in row]
+
+    def test_complete_bid_gets_place_button(self):
+        self.assertIn("place:7:v", self.callbacks(can_place=True))
+        self.assertNotIn("sent:7", self.callbacks(can_place=True))
+
+    def test_bid_with_gap_keeps_manual_button(self):
+        self.assertIn("sent:7", self.callbacks(needs_case=True))
+        self.assertFalse([c for c in self.callbacks(needs_case=True) if c.startswith("place:")])
+
+    def test_project_card_status_and_generate_button(self):
+        from app.telegram import formatting, keyboards
+        self.assertIn("Отклик сделан", formatting.format_project_notification(project(), bid_placed=True))
+        self.assertIn("Отклик не сделан", formatting.format_project_notification(project(), bid_placed=False))
+        self.assertNotIn("Отклик", formatting.format_project_notification(project()))
+        def gen(**kw):
+            return [b.callback_data for row in keyboards.project_detail_keyboard(project(), ai_enabled=True, **kw)
+                    .inline_keyboard for b in row if b.callback_data]
+        self.assertIn("gen:1", gen())
+        self.assertNotIn("gen:1", gen(bid_placed=True))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ CALLBACK_CANCEL_AI_PREFIX = "ai_cancel:"
 CALLBACK_RETRY_AI_PREFIX = "ai_retry:"
 CALLBACK_AI_USAGE = "ai_usage"
 CALLBACK_BID_SENT_PREFIX = "sent:"
+CALLBACK_PLACE_PREFIX = "place:"
 CALLBACK_SETTINGS = "settings"
 CALLBACK_ADD_CATEGORY = "settings:add_category"
 CALLBACK_CATEGORY_NAMES = "settings:category_names"
@@ -226,11 +227,13 @@ def empty_history_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def project_detail_keyboard(project: Project, *, ai_enabled: bool = False) -> InlineKeyboardMarkup:
+def project_detail_keyboard(project: Project, *, ai_enabled: bool = False,
+                            bid_placed: bool = False) -> InlineKeyboardMarkup:
+    generate = ai_enabled and not bid_placed
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔗 Открыть проект", url=project.url)],
-            *([[InlineKeyboardButton(text="Сгенерировать ставку", callback_data=f"{CALLBACK_GEN_PREFIX}{project.id}")]] if ai_enabled else []),
+            *([[InlineKeyboardButton(text="Сгенерировать ставку", callback_data=f"{CALLBACK_GEN_PREFIX}{project.id}")]] if generate else []),
             [InlineKeyboardButton(text=HIDE_BUTTON_TEXT, callback_data=CALLBACK_HIDE)],
         ]
     )
@@ -245,14 +248,22 @@ def notification_keyboard(project_id: str, *, ai_enabled: bool = False) -> Inlin
     )
 
 
-def regen_bid_keyboard(project_id: str, version: str = "", *, needs_case: bool = False) -> InlineKeyboardMarkup:
+def regen_bid_keyboard(project_id: str, version: str = "", *, needs_case: bool = False,
+                       can_place: bool = False) -> InlineKeyboardMarkup:
+    """can_place: the bid has no gaps, so the bot can post it on Freelancehunt;
+    otherwise it is completed and sent by hand, then marked as sent."""
     warning = [[InlineKeyboardButton(text="⚠️ Нет похожего кейса: заполни строку в [ ]",
                                      callback_data=CALLBACK_NOOP)]] if needs_case else []
+    place = [[InlineKeyboardButton(text="📨 Оставить отклик",
+                                   callback_data=f"{CALLBACK_PLACE_PREFIX}{project_id}:{version}")]] if can_place else []
+    sent = [] if can_place else [[InlineKeyboardButton(
+        text="📤 Отправил ставку", callback_data=f"{CALLBACK_BID_SENT_PREFIX}{project_id}")]]
     return InlineKeyboardMarkup(
         inline_keyboard=[
             *warning,
+            *place,
             [InlineKeyboardButton(text="Новый вариант", callback_data=f"{CALLBACK_REGEN_PREFIX}{project_id}:{version}")],
-            [InlineKeyboardButton(text="📤 Отправил ставку", callback_data=f"{CALLBACK_BID_SENT_PREFIX}{project_id}")],
+            *sent,
             [InlineKeyboardButton(text=HIDE_BUTTON_TEXT, callback_data=CALLBACK_HIDE)],
         ]
     )

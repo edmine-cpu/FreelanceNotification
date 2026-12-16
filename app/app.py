@@ -80,11 +80,11 @@ async def run(settings: Settings) -> None:
                 cases_path=user.cases_path)
         return generators[user.user_id]
 
-    dispatcher = build_dispatcher(settings, registry, generator_for, source, ai_store=ai_store)
     bidder = None
     if settings.fh_auto_submit and settings.ai_active:
         bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit)
         log.info("auto submit on: profile %s, signed in=%s", settings.fh_browser_profile, bidder.signed_in())
+    dispatcher = build_dispatcher(settings, registry, generator_for, source, ai_store=ai_store, bidder=bidder)
     notifier = PublicNotifier(bot, registry, source, settings, generator_for, screener, bidder=bidder)
 
     stop_event = asyncio.Event()

@@ -120,6 +120,40 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
                             return b.callback_data
         raise AssertionError("no retry button")
 
+    def latest_callback(self, prefix):
+        for req in reversed(self.session.requests):
+            markup = getattr(req, "reply_markup", None)
+            for row in (markup.inline_keyboard if markup else []):
+                for b in row:
+                    if (b.callback_data or "").startswith(prefix):
+                        return b.callback_data
+        raise AssertionError(f"no {prefix} button")
+
+    async def test_place_bid_button_posts_once_and_shows_status(self):
+        bidder = Mock(submit=AsyncMock())
+        self.dp["bidder"] = bidder
+        await self.feed(callback="gen:42")
+        place = self.latest_callback("place:42:")
+        await self.feed(callback=place)
+        bidder.submit.assert_awaited_once()
+        self.assertTrue(self.store.bid_sent(AI_OWNER_ID, "42"))
+        self.assertIn("Отклик сделан", self.session.requests[-1].text)
+        await self.feed(callback=place)
+        bidder.submit.assert_awaited_once()
+        await self.feed(callback="show:42")
+        card = [r for r in self.session.requests if "Отклик" in (getattr(r, "text", None) or "")][-1]
+        self.assertIn("✅ <b>Отклик сделан</b>", card.text)
+        self.assertNotIn("gen:42", [b.callback_data for row in card.reply_markup.inline_keyboard for b in row])
+
+    async def test_place_bid_failure_keeps_bid_unsent(self):
+        from app.browser import BidSubmitError
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("session", "Сессия Freelancehunt истекла.")))
+        self.dp["bidder"] = bidder
+        await self.feed(callback="gen:42")
+        await self.feed(callback=self.latest_callback("place:42:"))
+        self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
+        self.assertIn("Сессия Freelancehunt истекла", self.session.requests[-1].text)
+
     async def begin(self, pid="42"):
         await self.feed(callback="gen:"+pid)
         await self.feed(callback=self.latest_regen())

@@ -45,6 +45,9 @@ class PacedBot:
             await asyncio.sleep(exc.retry_after)
             return await self._bot.send_message(**kwargs)
 
+    async def edit_message_text(self, **kwargs):
+        return await self._bot.edit_message_text(**kwargs)
+
 
 class PublicNotifier:
     def __init__(

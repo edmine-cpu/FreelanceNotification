@@ -28,10 +28,13 @@ def build_dispatcher(
     generator_factory: Callable[[UserContext], BidGenerator | None],
     source: FreelancehuntSource,
     *, ai_store: AIStore | None = None,
+    bidder=None,
 ) -> Dispatcher:
     dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp["source"] = source
     dp["ai_store"] = ai_store or AIStore(settings.state_file.parent / "ai.sqlite3")
+    # The signed-in browser for the "Оставить отклик" button; None when off.
+    dp["bidder"] = bidder
     middleware = UserContextMiddleware(registry, generator_factory, dp["ai_store"])
     dp.message.outer_middleware(middleware)
     dp.callback_query.outer_middleware(middleware)

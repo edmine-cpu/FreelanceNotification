@@ -108,6 +108,11 @@ class AIStore:
                                   (user_id, project_id))
         return cur.rowcount == 1
 
+    def bid_sent(self, user_id: int, project_id: str) -> bool:
+        row = self.db.execute("SELECT sent FROM bid_log WHERE user_id=? AND project_id=?",
+                              (user_id, project_id)).fetchone()
+        return bool(row and row[0])
+
     def bids_to_check(self, user_id: int, now: float | None = None, max_age_days: int = 30,
                       min_interval: float = 1800) -> list[dict]:
         now = now or time.time()
