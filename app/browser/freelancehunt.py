@@ -22,6 +22,15 @@ log = logging.getLogger(__name__)
 
 BID_FORM = "form#world_safe_bid_form, form#addbid"
 _GAP_RE = re.compile(r"\{(?:price|deadline|case)\}|\[[^\]\n]+\]")
+# The model wrote a refusal or a moral objection instead of a bid.
+_REFUSAL_RE = re.compile(
+    r"(?i)\b(?:не\s+(?:могу|можу|буду|стану|готов\w*)\s+(?:вам\s+)?(?:с\s+этим\s+|з\s+цим\s+)?"
+    r"(?:помо\w*|допом\w*|бра\w*|взя\w*|узя\w*|выполн\w*|викон\w*|писать|писати|участв\w*|бер\w*)"
+    r"|не\s+(?:берусь|возьмусь|візьмусь|беруся)"
+    r"|(?:вынужден|вимушений|змушений)\w*\s+отказ\w*|відмов\w*\s+від"
+    r"|(?:нарушает|порушує)\s+(?:правил|закон)|неэтичн\w*|неетичн\w*|незаконн\w*"
+    r"|as an ai|i (?:can(?:no|')t|won't|will not)\s+(?:help|assist|write|do)|i'm sorry, but)"
+)
 _CHALLENGE_TITLES = ("один момент", "just a moment", "attention required")
 
 
@@ -53,6 +62,8 @@ def bid_gap(result: dict) -> str:
         return "у отклика нет цены и срока"
     if _GAP_RE.search(result.get("rendered", "")):
         return "в отклике есть незаполненное место"
+    if _REFUSAL_RE.search(result.get("rendered", "")):
+        return "похоже, AI отказался или написал не отклик, проверьте текст"
     return ""
 
 

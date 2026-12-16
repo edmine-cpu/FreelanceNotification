@@ -39,6 +39,21 @@ class BidGapTests(unittest.TestCase):
             with self.subTest(case=case["rendered"][:20]):
                 self.assertTrue(bid_gap(case))
 
+    def test_refusals_are_not_sent(self):
+        for text in ["К сожалению, я не могу помочь с таким проектом, могу предложить другое.",
+                     "Не буду браться за это: это нарушает правила площадки.",
+                     "Вибачте, не можу допомогти з цим завданням.",
+                     "I'm sorry, but I can't help with that request."]:
+            with self.subTest(text=text):
+                self.assertIn("отказался", bid_gap(result(rendered=text + "\n\nЦена 300 $")))
+
+    def test_ordinary_bids_are_not_refusals(self):
+        for text in ["Не могу гарантировать сроки без доступа к API, уточню после созвона.",
+                     "Сделаю бота, который не будет помогать спамерам: добавлю антиспам.",
+                     "Готов взяться сегодня, сначала проверю текущий код."]:
+            with self.subTest(text=text):
+                self.assertEqual(bid_gap(result(rendered=text + "\n\nЦена 300 $")), "")
+
     def test_order_uses_upper_deadline(self):
         order = order_from_bid(URL, result())
         self.assertEqual((order.amount, order.currency, order.days), (Decimal("300"), "USD", 4))
