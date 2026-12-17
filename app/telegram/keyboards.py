@@ -146,6 +146,17 @@ def raw_callback(skill_id: int, page: int) -> str:
 # --- Main screen ---
 
 
+FREELANCEHUNT_STATS_URL = "https://freelancehunt.com/my/views"
+FREELANCEHUNT_PROJECTS_URL = "https://freelancehunt.com/projects"
+
+
+def _site_links() -> list[InlineKeyboardButton]:
+    return [
+        InlineKeyboardButton(text="📊 Статистика FH", url=FREELANCEHUNT_STATS_URL),
+        InlineKeyboardButton(text="🌐 Проекты FH", url=FREELANCEHUNT_PROJECTS_URL),
+    ]
+
+
 def _queue_button(queued: int | None = None) -> InlineKeyboardButton:
     return _button("⏳ Очередь" + (f" · {queued}" if queued else ""), CALLBACK_QUEUE)
 
@@ -156,13 +167,14 @@ def main_keyboard(*, owner: bool, active: bool, todo: int | None = None,
     projects = _button("📋 Проекты", list_callback(LIST_FILTER_ALL, 0))
     categories = _button("📂 Категории", CALLBACK_CATEGORIES)
     if not owner:
-        return _markup([projects, categories], [pause])
+        return _markup([projects, categories], [pause], _site_links())
     todo_text = "🎯 Без отклика" + (f" · {todo}" if todo else "")
     return _markup(
         [_button(todo_text, f"{CALLBACK_TODO_PREFIX}0"), _queue_button(queued)],
         [projects, _button("✍️ Отклики", CALLBACK_BIDS)],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), categories],
         [_button("👤 Профиль", CALLBACK_PROFILE), pause],
+        _site_links(),
     )
 
 
