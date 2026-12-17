@@ -141,6 +141,11 @@ class SiteLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(site_limit("Сделать ставку", now))
         self.assertAlmostEqual(site_limit("Достигнут лимит", now).until, now + 3600)
 
+    def test_playwright_accepts_the_notice_pattern(self):
+        from playwright._impl.isomorphic.string_utils import escape_regex_flags
+        from app.browser.freelancehunt import _SITE_LIMIT_RE
+        self.assertEqual(escape_regex_flags(_SITE_LIMIT_RE), "i")
+
     async def test_the_cap_is_remembered_across_a_restart(self):
         with TemporaryDirectory() as tmp:
             profile = Path(tmp) / "freelancehunt"

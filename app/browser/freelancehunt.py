@@ -77,7 +77,8 @@ class BidSubmitError(Exception):
 _MONTHS = {name: number for number, name in enumerate(
     ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
      "октября", "ноября", "декабря"), start=1)}
-_SITE_LIMIT_RE = re.compile(r"(?i)достигнут лимит")
+# Also handed to Playwright, which takes the IGNORECASE flag but not an inline "(?i)".
+_SITE_LIMIT_RE = re.compile(r"достигнут лимит", re.IGNORECASE)
 _SITE_LIMIT_COUNT_RE = re.compile(r"(\d+)\s+став")
 _SITE_LIMIT_WHEN_RE = re.compile(r"(?i)после\s+(\d{1,2})\s+([а-яё]+),?\s+(\d{1,2}):(\d{2})")
 _SITE_TZ = ZoneInfo("Europe/Kyiv")
@@ -480,8 +481,8 @@ class BrowserBidder:
             " return r.left >= 0 && r.right <= window.innerWidth + 1 }", arg=BID_FORM, timeout=10_000)
 
     async def _site_limit(self, page) -> BidSubmitError | None:
-        notice = page.get_by_text(_SITE_LIMIT_RE).first
         try:
+            notice = page.get_by_text(_SITE_LIMIT_RE).first
             if not await notice.count():
                 return None
             return site_limit(await notice.inner_text())
