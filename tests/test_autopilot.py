@@ -253,6 +253,61 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
             await notifier.send_queue()
             send.assert_called_once()
 
+    async def test_browser_failure_queues_the_bid_for_a_retry(self):
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("failed", "Браузер не смог заполнить форму ставки.")))
+        bot, _ = await self.run_project({}, bidder)
+        draft = bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("Браузер не смог заполнить форму ставки. В очереди, повторю сам через 15 мин.", draft)
+        item, = self.prefs["autopilot_queue"]
+        self.assertEqual((item["id"], item["why"], item["tries"], item["src"]), ("1", "failed", 1, "auto"))
+        self.assertGreater(item["next"], item["at"])
+        # The bot retries on its own: no "this one is yours" message.
+        self.assertEqual(bot.send_message.await_count, 1)
+
+    async def test_blocked_sign_in_is_checked_again_on_its_own(self):
+        from app.telegram import bid_queue
+        self.prefs = {"autopilot_blocked": "session"}
+
+        async def update(**values):
+            self.prefs.update(values)
+
+        store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
+        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=0),
+                      sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
+        notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
+                                bid_generator=Mock(store=Mock()), user_id=AI_OWNER_ID, bidder=bidder)
+        bid_queue._RECHECKED.pop(AI_OWNER_ID, None)
+        with patch("app.telegram.bid_queue.recheck", AsyncMock()) as recheck, \
+                patch("app.telegram.bid_queue.send_queue", AsyncMock()) as send, \
+                patch("app.telegram.bid_queue.time.time", return_value=1_000_000):
+            await notifier.send_queue()
+            recheck.assert_not_called()
+        with patch("app.telegram.bid_queue.recheck", AsyncMock()) as recheck, \
+                patch("app.telegram.bid_queue.send_queue", AsyncMock()) as send, \
+                patch("app.telegram.bid_queue.time.time", return_value=1_000_000 + 30 * 60):
+            await notifier.send_queue()
+            await asyncio.sleep(0)
+            recheck.assert_awaited_once()
+            send.assert_not_called()
+        bid_queue._RECHECKED.pop(AI_OWNER_ID, None)
+
+    async def test_a_failed_bid_is_retried_after_its_pause(self):
+        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "at": 2_000_000_000,
+                                           "why": "failed", "tries": 1, "next": 4_000_000_000}]}
+        store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock())
+        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=0),
+                      sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
+        notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
+                                bid_generator=Mock(store=Mock()), user_id=AI_OWNER_ID, bidder=bidder)
+        with patch("app.telegram.bid_queue.send_queue", AsyncMock()) as send:
+            await notifier.send_queue()
+            send.assert_not_called()
+            self.prefs["autopilot_queue"][0]["next"] = 1
+            await notifier.send_queue()
+            await asyncio.sleep(0)
+            send.assert_awaited_once()
+            self.assertTrue(send.await_args.kwargs["quiet"])
+
     async def test_daily_limit_is_announced_once_a_day(self):
         bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("limit", "Достигнут дневной лимит.")))
         bot, _ = await self.run_project({"autopilot_limit": 5}, bidder)

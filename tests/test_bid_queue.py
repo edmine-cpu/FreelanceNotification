@@ -167,6 +167,117 @@ class SiteLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.reason, "site_limit")
 
 
+class RetryTests(unittest.IsolatedAsyncioTestCase):
+    async def drain(self, queue, submit, *, force=False, quiet=True, prefs=None):
+        self.store = Store({**(prefs or {}), "autopilot_queue": queue})
+        self.bot = AsyncMock()
+        bidder = Mock(submit=submit, check_session=AsyncMock(return_value=""))
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+            await bid_queue.send_queue(self.bot, 1, user_id=AI_OWNER_ID, store=self.store,
+                                       settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store,
+                                       force=force, quiet=quiet)
+        return self.store.data.get("autopilot_queue", [])
+
+    @staticmethod
+    def item(pid, **extra):
+        return {"id": pid, "v": f"v{pid}", "msg": 100, "at": 2_000_000_000, **extra}
+
+    async def test_a_browser_failure_is_retried_then_given_up(self):
+        error = BidSubmitError("failed", "Браузер не смог заполнить форму ставки.")
+        left = await self.drain([self.item("1")], AsyncMock(side_effect=error))
+        self.assertEqual((left[0]["tries"], left[0]["why"]), (1, "failed"))
+        self.bot.send_message.assert_not_awaited()
+        left = await self.drain(left, AsyncMock(side_effect=error), force=True)
+        self.assertEqual(left[0]["tries"], 2)
+        left = await self.drain(left, AsyncMock(side_effect=error), force=True)
+        self.assertEqual(left, [])
+        report = self.bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Попыток было: 3, больше не повторяю.", report)
+        self.assertIn("Отклик не отправлен", self.bot.edit_message_text.await_args.kwargs["text"])
+
+    async def test_a_bid_waiting_out_its_pause_is_not_tried(self):
+        submit = AsyncMock()
+        left = await self.drain([self.item("1", why="failed", tries=1, next=4_000_000_000), self.item("2")], submit)
+        self.assertEqual([c.args[0].url for c in submit.await_args_list], [URL.format(2)])
+        self.assertEqual([i["id"] for i in left], ["1"])
+        self.assertIn("Повторю сам", self.bot.send_message.await_args.kwargs["text"])
+        self.assertIn("ap:queue", str(self.bot.send_message.await_args.kwargs["reply_markup"]))
+
+    async def test_a_quiet_pass_with_nothing_new_says_nothing(self):
+        left = await self.drain([self.item("1"), self.item("2")],
+                                AsyncMock(side_effect=BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)))
+        self.assertEqual([(i["id"], i.get("why")) for i in left], [("1", "site_limit"), ("2", None)])
+        self.bot.send_message.assert_not_awaited()
+        await self.drain(left, AsyncMock(side_effect=BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)),
+                         quiet=False)
+        self.assertIn("Остановился: Лимит Freelancehunt.", self.bot.send_message.await_args.kwargs["text"])
+
+    async def test_a_bid_added_during_a_pass_is_kept(self):
+        store = Store({"autopilot_queue": [self.item("1"), self.item("2")]})
+
+        async def submit(order, **kwargs):
+            if order.url == URL.format(1):
+                # Meanwhile the autopilot queues a new bid and the owner removes "2".
+                await bid_queue.enqueue(store, "9", "v9", 7, BidSubmitError("site_limit", "Лимит.", 1))
+                await bid_queue.remove(store, "2")
+                raise BidSubmitError("failed", "Сбой браузера.")
+
+        bidder = Mock(submit=AsyncMock(side_effect=submit))
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+            await bid_queue.send_queue(AsyncMock(), 1, user_id=AI_OWNER_ID, store=store,
+                                       settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store,
+                                       quiet=True)
+        bidder.submit.assert_awaited_once()
+        self.assertEqual([i["id"] for i in store.data["autopilot_queue"]], ["1", "9"])
+
+    async def test_recheck_stays_silent_while_the_check_holds_and_sends_after(self):
+        store = Store({"autopilot_blocked": "session", "autopilot_queue": [self.item("1")]})
+        bot = AsyncMock()
+        bidder = Mock(check_session=AsyncMock(return_value="Freelancehunt показал проверку Cloudflare."),
+                      submit=AsyncMock())
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
+        deps = dict(user_id=AI_OWNER_ID, store=store, settings=SimpleNamespace(fh_remote_url=""), bidder=bidder,
+                    ai_store=ai_store)
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+            await bid_queue.recheck(bot, 1, **deps)
+            bot.send_message.assert_not_awaited()
+            self.assertEqual(store.data["autopilot_blocked"], "session")
+            bidder.check_session.return_value = ""
+            await bid_queue.recheck(bot, 1, **deps)
+        bidder.submit.assert_awaited_once()
+        self.assertNotIn("autopilot_blocked", store.data)
+        self.assertNotIn("autopilot_queue", store.data)
+        self.assertIn("Проверил сам", bot.send_message.await_args.kwargs["text"])
+        self.assertIsNone(bid_queue.recheck_at(AI_OWNER_ID))
+
+
+class QueueScreenTests(unittest.TestCase):
+    def test_each_bid_says_why_it_waits_and_what_comes_next(self):
+        from app.telegram import formatting, keyboards
+        now = 2_000_000_000
+        entries = [({"id": "1", "v": "v1", "at": now - 600, "why": "site_limit", "src": "auto"}, project("1")),
+                   ({"id": "2", "v": "v2", "at": now - 60, "why": "failed", "tries": 2, "next": now + 900,
+                     "err": "Браузер не смог заполнить форму ставки.", "src": "manual"}, project("2")),
+                   ({"id": "3", "v": "v3", "at": now}, None)]
+        status = formatting.queue_status(now=now, tz="Europe/Kyiv", auto=True, paused=False, blocked=False,
+                                         recheck_at=None, recheck_minutes=30, site_until=now + 3600,
+                                         sent_today=3, daily_limit=20)
+        text = formatting.format_queue(entries, status=status, now=now, tz="Europe/Kyiv", max_tries=3,
+                                       max_age=3 * 86400)
+        self.assertIn("Очередь откликов</b>: 3", text)
+        self.assertIn("Лимит ставок Freelancehunt: отправлю после", text)
+        self.assertIn("CRM 1", text)
+        self.assertIn("попытка 2 из 3, следующая в", text)
+        self.assertIn("· кнопкой", text)
+        self.assertIn("Проект 3: его больше нет", text)
+        buttons = [b.callback_data for row in keyboards.queue_keyboard(["1", "2"]).inline_keyboard for b in row]
+        self.assertEqual(buttons[:4], ["ap:queue:go", "ap:queue", "ap:queue:del:1", "ap:queue:del:2"])
+        main = keyboards.main_keyboard(owner=True, active=True, queued=2)
+        self.assertIn("⏳ Очередь · 2", [b.text for row in main.inline_keyboard for b in row])
+
+
 class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
     def test_link_keeps_the_password_out_of_the_request(self):
         link = remote_link("https://fh.example/", "Ab12Cd34")

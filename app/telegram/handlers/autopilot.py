@@ -55,6 +55,10 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
     parts = (callback.data or "").split(":")[1:]
     section = parts[0] if parts else ""
     value = parts[1] if len(parts) > 1 else ""
+    if section == "queue":
+        await _queue_flow(callback, parts[1:], settings=settings, store=store, bidder=bidder,
+                          ai_store=ai_store, source=source)
+        return
     if section in {"remote", "unblock"} and bidder is not None:
         await _check_flow(callback, section, value, settings=settings, store=store, bidder=bidder,
                           ai_store=ai_store, source=source)
@@ -147,6 +151,67 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
         return
 
     await edit(callback, *await screen(settings, store, bidder))
+    await callback.answer(toast)
+
+
+async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, user_id: int) -> views.View:
+    """Every bid waiting in the queue, why, and when it is tried next."""
+    prefs = await store.prefs()
+    pilot = await autopilot.load(store, settings, bidder)
+    now = time.time()
+    entries = []
+    for item in bid_queue.items(prefs):
+        if ai_store is not None and ai_store.bid_sent(user_id, item["id"]):
+            continue
+        project = await store.find_project(item["id"]) or await store.find_project(item["id"], manual=True)
+        entries.append((item, project))
+    tz = getattr(settings, "ai_cost_timezone", None)
+    try:
+        site_until = float(bidder.site_limit_until()) if bidder is not None else 0.0
+    except (AttributeError, TypeError, ValueError):
+        site_until = 0.0
+    status = formatting.queue_status(
+        now=now, tz=tz, auto=pilot.effective_mode == autopilot.MODE_AUTO, paused=pilot.paused(now),
+        blocked=bool(pilot.blocked), recheck_at=bid_queue.recheck_at(user_id),
+        recheck_minutes=bid_queue.RECHECK_MINUTES, site_until=site_until,
+        sent_today=common.sent_today(bidder) or 0, daily_limit=pilot.daily_limit)
+    text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES,
+                                   max_age=bid_queue.MAX_AGE)
+    return text, keyboards.queue_keyboard([item["id"] for item, _ in entries[:formatting.QUEUE_SHOWN]])
+
+
+async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Settings, store: StateStore,
+                      bidder, ai_store, source) -> None:
+    """ap:queue shows the queue; :go sends it now, :del:<project> removes one
+    bid, :clear (then :clear:ok) removes them all."""
+    user_id = callback.from_user.id
+    action = args[0] if args else ""
+    toast = ""
+    if action == "del" and len(args) > 1:
+        toast = "Убрал из очереди" if await bid_queue.remove(store, args[1]) else "Его уже нет в очереди"
+    elif action == "clear":
+        if args[1:] != ["ok"]:
+            await edit(callback, formatting.QUEUE_CLEAR_CONFIRM, keyboards.queue_clear_keyboard())
+            await callback.answer()
+            return
+        await bid_queue.clear(store)
+        toast = "Очередь очищена"
+    elif action == "go":
+        if bidder is None or ai_store is None:
+            await callback.answer(_NO_BROWSER, show_alert=True)
+            return
+        if bid_queue.busy(user_id):
+            await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
+            return
+        chat_id = callback.message.chat.id if callback.message else user_id
+        deps = dict(user_id=user_id, store=store, settings=settings, bidder=bidder, ai_store=ai_store, source=source)
+        if (await store.prefs()).get("autopilot_blocked"):
+            # The check first: the queue follows it once Freelancehunt opens.
+            bid_queue.start(bid_queue.resume(callback.bot, chat_id, **deps))
+        else:
+            bid_queue.start(bid_queue.send_queue(callback.bot, chat_id, force=True, **deps))
+        toast = formatting.QUEUE_SENDING
+    await edit(callback, *await queue_screen(settings, store, bidder, ai_store, user_id))
     await callback.answer(toast)
 
 

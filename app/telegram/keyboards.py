@@ -35,6 +35,7 @@ CALLBACK_BIDS_COSTS = "bids:cost"
 CALLBACK_BIDS_BALANCE = "bids:bal"        # enter the API balance; bids:bal:clear forgets it
 CALLBACK_BULK = "bulk"                    # bid on every project without a bid: bulk, bulk:go, bulk:stop
 CALLBACK_AUTOPILOT = "ap"
+CALLBACK_QUEUE = "ap:queue"                # ap:queue:go, ap:queue:del:<project>, ap:queue:clear[:ok]
 CALLBACK_CATEGORIES = "cats"
 CALLBACK_CATEGORY_PREFIX = "cat:"
 CALLBACK_ADD_CATEGORY = "cat:add"
@@ -145,7 +146,12 @@ def raw_callback(skill_id: int, page: int) -> str:
 # --- Main screen ---
 
 
-def main_keyboard(*, owner: bool, active: bool, todo: int | None = None) -> InlineKeyboardMarkup:
+def _queue_button(queued: int | None = None) -> InlineKeyboardButton:
+    return _button("⏳ Очередь" + (f" · {queued}" if queued else ""), CALLBACK_QUEUE)
+
+
+def main_keyboard(*, owner: bool, active: bool, todo: int | None = None,
+                  queued: int | None = None) -> InlineKeyboardMarkup:
     pause = _button("⏸ Пауза", CALLBACK_PAUSE) if active else _button("▶️ Возобновить", CALLBACK_RESUME)
     projects = _button("📋 Проекты", list_callback(LIST_FILTER_ALL, 0))
     categories = _button("📂 Категории", CALLBACK_CATEGORIES)
@@ -153,7 +159,7 @@ def main_keyboard(*, owner: bool, active: bool, todo: int | None = None) -> Inli
         return _markup([projects, categories], [pause])
     todo_text = "🎯 Без отклика" + (f" · {todo}" if todo else "")
     return _markup(
-        [_button(todo_text, f"{CALLBACK_TODO_PREFIX}0")],
+        [_button(todo_text, f"{CALLBACK_TODO_PREFIX}0"), _queue_button(queued)],
         [projects, _button("✍️ Отклики", CALLBACK_BIDS)],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), categories],
         [_button("👤 Профиль", CALLBACK_PROFILE), pause],
@@ -390,6 +396,28 @@ def autopilot_blocked_keyboard(*, remote: bool = False) -> InlineKeyboardMarkup:
     )
 
 
+def queue_keyboard(project_ids: list[str]) -> InlineKeyboardMarkup:
+    """The queue screen: send now, remove one bid (by its number), clear."""
+    refresh = _button("🔄 Обновить", CALLBACK_QUEUE)
+    if not project_ids:
+        return _markup([refresh], [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()])
+    remove = [_button(f"✖️ {number}", f"{CALLBACK_QUEUE}:del:{pid}") for number, pid in enumerate(project_ids, 1)]
+    return _markup(
+        [_button("📤 Отправить сейчас", f"{CALLBACK_QUEUE}:go"), refresh],
+        *(remove[i:i + 5] for i in range(0, len(remove), 5)),
+        [_button("🗑 Очистить очередь", f"{CALLBACK_QUEUE}:clear")],
+        [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()],
+    )
+
+
+def queue_clear_keyboard() -> InlineKeyboardMarkup:
+    return _markup([_button("🗑 Да, очистить", f"{CALLBACK_QUEUE}:clear:ok")], [_button(BACK, CALLBACK_QUEUE)])
+
+
+def queue_report_keyboard() -> InlineKeyboardMarkup:
+    return _markup([_queue_button(), _hide()])
+
+
 def remote_screen_keyboard(link: str) -> InlineKeyboardMarkup:
     return _markup(
         [InlineKeyboardButton(text="📱 Открыть браузер", url=link)],
@@ -417,6 +445,7 @@ def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None) 
         [_choice("Выкл: только уведомления", "ap:mode:off", mode == autopilot.MODE_OFF)],
         [_button("🎚 Лимит", "ap:limit"), _button("📂 Категории", "ap:cats")],
         [_button("🤔 Под вопросом", "ap:maybe"), _button("💰 Бюджет", "ap:budget")],
+        [_queue_button(pilot.queued)] if pilot.can_submit else [],
     ]
     if pilot.blocked and mode == autopilot.MODE_AUTO:
         rows.append([_button("📱 Открыть браузер", "ap:remote"),
@@ -521,8 +550,8 @@ def bulk_progress_keyboard() -> InlineKeyboardMarkup:
     return _markup([_button("⏹ Остановить", f"{CALLBACK_BULK}:stop")])
 
 
-def bulk_summary_keyboard() -> InlineKeyboardMarkup:
-    return _markup([_button("🎯 Без отклика", f"{CALLBACK_TODO_PREFIX}0"), _menu()])
+def bulk_summary_keyboard(*, queued: bool = False) -> InlineKeyboardMarkup:
+    return _markup([_queue_button()] if queued else [], [_button("🎯 Без отклика", f"{CALLBACK_TODO_PREFIX}0"), _menu()])
 
 
 # --- Categories ---

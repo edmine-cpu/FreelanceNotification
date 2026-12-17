@@ -28,7 +28,7 @@ from app.llm import QuotaExceededError
 from app.source import FreelancehuntSource
 from app.storage import StateStore
 from app.projects import Project
-from .. import formatting, keyboards, views
+from .. import bid_queue, formatting, keyboards, views
 from ..bid_status import FULL_NOTICE, bid_placed
 from . import common
 from .callbacks import _edit_menu_from_state, _remember_menu_message
@@ -151,15 +151,25 @@ def _split(data: str) -> tuple[str, str | None]:
 
 async def _submit(bot, bidder, store: StateStore, settings: Settings, ai_store: AIStore, user_id: int,
                   target: int | None, project: Project, result: dict) -> None:
-    """Post a complete bid through the browser and show the outcome in the message."""
+    """Post a complete bid through the browser and show the outcome in the message.
+    The check, a cap or a browser failure puts it in the queue, tried again on its own."""
     pilot = await autopilot.load(store, settings, bidder)
     try:
         await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit, manual=True)
     except BidSubmitError as exc:
+        if exc.reason in bid_queue.REASONS:
+            item = await bid_queue.enqueue(store, project.id, str(result.get("version", "")), target, exc,
+                                           manual=True)
+            if exc.reason == "session":
+                await store.update_prefs(autopilot_blocked="session")
+            await render(bot, user_id, target, views.draft_view(
+                project, result, can_submit=True, note=formatting.queued_note(item, bid_queue.RETRY_MINUTES)))
+            return
         await render(bot, user_id, target, views.send_failed_view(project, result, formatting.submit_error(exc)))
         return
     ai_store.mark_bid_sent(user_id, project.id)
     common.bid_sent_now(user_id)
+    await bid_queue.remove(store, project.id)
     if pilot.blocked:
         # A bid went through, so the sign-in works again.
         await store.update_prefs(autopilot_blocked=None)
@@ -547,6 +557,7 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
     sent, skipped, ai_fails, stopped = 0, 0, 0, ""
     needs: list[tuple[Project, str]] = []
     failed: list[tuple[Project, str]] = []
+    queued: list[tuple[Project, str]] = []
     run_id = uuid.uuid4().hex[:8]
     progress = keyboards.bulk_progress_keyboard()
     try:
@@ -582,10 +593,17 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                     await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit,
                                         manual=True)
                 except BidSubmitError as exc:
+                    if exc.reason in bid_queue.REASONS:
+                        item = await bid_queue.enqueue(store, project.id, str(result.get("version", "")), None,
+                                                       exc, manual=True)
+                        queued.append((project, formatting.QUEUE_WHY[item["why"]]))
+                        if exc.reason == "session":
+                            await store.update_prefs(autopilot_blocked="session")
+                    else:
+                        failed.append((project, formatting.submit_error(exc)))
                     if exc.reason in {"limit", "site_limit", "session"}:
                         stopped = formatting.bulk_stop_reason(exc)
                         break
-                    failed.append((project, formatting.submit_error(exc)))
                     continue
                 ai_store.mark_bid_sent(user_id, project.id)
                 common.bid_sent_now(user_id)
@@ -599,10 +617,10 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
         stopped = "внутренняя ошибка, попробуй ещё раз."
     finally:
         _BULK.pop(user_id, None)
-    left = len(projects) - sent - skipped - len(needs) - len(failed)
+    left = len(projects) - sent - skipped - len(needs) - len(failed) - len(queued)
     view = (formatting.format_bulk_summary(sent=sent, needs=needs, failed=failed, skipped=skipped,
-                                           stopped=stopped, left=left if stopped else 0),
-            keyboards.bulk_summary_keyboard())
+                                           stopped=stopped, left=left if stopped else 0, queued=queued),
+            keyboards.bulk_summary_keyboard(queued=bool(queued)))
     # A new message, so the result arrives with a sound; the progress one goes away.
     try:
         summary = await bot.send_message(chat_id=user_id, text=view[0], reply_markup=view[1],

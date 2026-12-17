@@ -129,7 +129,11 @@ class BulkRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generator.generate_bid.await_count, 2)
         self.assertIn("Отправлено: <b>1</b>", summary)
         self.assertIn("Остановился: дневной лимит", summary)
-        self.assertIn("Не дошёл до 2 проектов", summary)
+        # The bid the limit stopped is ready: it waits in the queue, the last project was not reached.
+        self.assertIn("В очереди, отправлю сам: <b>1</b>", summary)
+        self.assertIn("Не дошёл до 1 проекта", summary)
+        queue = self.store.update_prefs.await_args_list[0].kwargs["autopilot_queue"]
+        self.assertEqual([(i["id"], i["why"], i["src"]) for i in queue], [("2", "limit", "manual")])
 
     async def test_a_silent_ai_ends_the_pass_instead_of_failing_on_every_project(self):
         summary = await self.run_bulk([project(n) for n in range(1, 7)], [BidGenerationError("нет ответа")] * 6)

@@ -267,8 +267,11 @@ def site_limit_alert(cause: str) -> str:
 
 def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, stopped: str,
                 left: int, timed_out: bool = False, resumed: bool = True) -> str:
-    lines = ["✅ <b>Вход работает, автопилот снова отправляет</b>" if resumed
-             else "📤 <b>Отправил отклики из очереди</b>"]
+    if resumed:
+        head = "✅ <b>Вход работает, автопилот снова отправляет</b>"
+    else:
+        head = "📤 <b>Отправил отклики из очереди</b>" if sent else "📤 <b>Очередь откликов</b>"
+    lines = [head]
     if timed_out:
         lines.append("Браузер закрылся по времени, проверку ты уже прошёл.")
     if sent or failed or skipped or left:
@@ -281,7 +284,108 @@ def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, s
         lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
         if left:
             lines.append(f"Остались в очереди: {left}. Отправлю сам, когда лимит снимется.")
+    elif left:
+        lines += ["", f"Остались в очереди: {left}. Повторю сам, время видно в «⏳ Очередь»."]
     return "\n".join(lines)
+
+
+RECHECK_PASSED = "🛡 Проверил сам: Freelancehunt снова открывается без проверки Cloudflare."
+
+
+def tries_used(reason: str, tries: int) -> str:
+    return f"{reason} Попыток было: {tries}, больше не повторяю."
+
+
+QUEUE_WHY = {
+    "session": "🛡 проверка Cloudflare или вход",
+    "site_limit": "⏳ лимит ставок Freelancehunt",
+    "limit": "⏳ дневной лимит бота",
+    "failed": "⚠️ сбой браузера",
+}
+
+
+def queued_note(item: dict, retry_minutes: int) -> str:
+    """The line under a bid that went to the queue instead of the site."""
+    why = item.get("why")
+    if why == "site_limit":
+        return "Не отправил: лимит ставок Freelancehunt. В очереди, отправлю сам, когда он снимется."
+    if why == "limit":
+        return "Не отправил: лимит на сегодня исчерпан. В очереди, отправлю сам, когда лимит позволит."
+    if why == "failed":
+        cause = (item.get("err") or "сбой браузера.").rstrip(".")
+        return f"Не отправил: {cause}. В очереди, повторю сам через {retry_minutes} мин."
+    return "Не отправил: нужен вход в Freelancehunt. В очереди, отправлю сам после проверки."
+
+
+def _when(ts: float, tz: str | None, now: float) -> str:
+    try:
+        zone = ZoneInfo(tz or "Europe/Kyiv")
+    except Exception:
+        zone = ZoneInfo("Europe/Kyiv")
+    moment = datetime.fromtimestamp(ts, zone)
+    same_day = moment.date() == datetime.fromtimestamp(now, zone).date()
+    return moment.strftime("%H:%M" if same_day else "%d.%m %H:%M")
+
+
+QUEUE_SHOWN = 10
+
+
+def queue_status(*, now: float, tz: str | None, auto: bool, paused: bool, blocked: bool,
+                 recheck_at: float | None, recheck_minutes: int, site_until: float,
+                 sent_today: int, daily_limit: int) -> str:
+    """When the queue goes out on its own, or why it does not."""
+    if paused:
+        return "⏸ Автопилот на паузе: сам не отправляю. Можно нажать «Отправить сейчас»."
+    if not auto:
+        return "⏸ Автопилот не в режиме «Авто»: сам не отправляю. Можно нажать «Отправить сейчас»."
+    if blocked:
+        nxt = f", следующая проверка около {_when(recheck_at, tz, now)}" if recheck_at and recheck_at > now else ""
+        return (f"🛡 Нужна проверка Cloudflare или вход. Проверяю сам раз в {recheck_minutes} мин{nxt}. "
+                "Быстрее: «📱 Открыть браузер» в «Автопилоте».")
+    if site_until > now:
+        return f"⏳ Лимит ставок Freelancehunt: отправлю после {_when(site_until, tz, now)}."
+    if sent_today >= daily_limit:
+        return (f"⏳ Дневной лимит бота исчерпан ({sent_today} из {daily_limit}): отправлю завтра "
+                "или раньше, если поднять лимит в «Автопилоте».")
+    return "▶️ Отправляю сам при ближайшей проверке, раз в минуту."
+
+
+def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now: float, tz: str | None,
+                 max_tries: int, max_age: float) -> str:
+    """The queue screen: every waiting bid, why it waits and what happens next."""
+    if not entries:
+        return ("⏳ <b>Очередь откликов пуста</b>\n\n"
+                "Сюда попадают готовые отклики, которые не ушли: проверка Cloudflare, лимит ставок "
+                "Freelancehunt или бота, сбой браузера. Я повторяю их сам и пишу, когда отправил.")
+    lines = [f"⏳ <b>Очередь откликов</b>: {len(entries)}", status, ""]
+    for number, (item, project) in enumerate(entries[:QUEUE_SHOWN], start=1):
+        if project is None:
+            lines.append(f"{number}. Проект {html.escape(item['id'])}: его больше нет, уберу из очереди.")
+            continue
+        link = f'<a href="{html.escape(project.url, quote=True)}">{html.escape(_clip(project.title, 60))}</a>'
+        detail = [QUEUE_WHY.get(item.get("why"), "⏳ ждёт отправки")]
+        if item.get("why") == "failed":
+            err = (item.get("err") or "").strip()
+            if err:
+                detail[0] += f": {html.escape(_clip(err, 100))}"
+            tries = int(item.get("tries") or 1)
+            nxt = item.get("next") or 0
+            detail.append(f"попытка {tries} из {max_tries}, следующая "
+                          + (f"в {_when(nxt, tz, now)}" if nxt > now else "при ближайшей проверке"))
+        detail.append(f"с {_when(item.get('at') or now, tz, now)}" + (" · кнопкой" if item.get("src") == "manual" else ""))
+        if now - (item.get("at") or now) > max_age:
+            detail.append("старше 3 дней, уберу")
+        lines += [f"{number}. {link}", "    " + " · ".join(detail)]
+    if len(entries) > QUEUE_SHOWN:
+        lines.append(f"… и ещё {len(entries) - QUEUE_SHOWN}")
+    lines += ["", "«✖️ N» убирает отклик из очереди, черновик остаётся в его сообщении."]
+    return "\n".join(lines)
+
+
+QUEUE_CLEAR_CONFIRM = ("🗑 <b>Очистить очередь?</b>\n"
+                       "Эти отклики не уйдут сами. Черновики останутся в сообщениях проектов.")
+QUEUE_SENDING = "Отправляю очередь. Итог пришлю сообщением."
+QUEUE_BUSY = "Очередь уже отправляется или идёт проверка входа. Подожди немного."
 
 
 def autopilot_limit_alert(limit: int) -> str:
@@ -356,12 +460,13 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
     elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
         queued = f" В очереди: {pilot.queued}." if pilot.queued else ""
         warnings.append("⚠️ Нужна проверка Cloudflare или вход в Freelancehunt. Пока готовлю черновики, "
-                        f"но не отправляю.{queued} Кнопка «📱 Открыть браузер» в «Автопилоте».")
+                        f"но не отправляю.{queued} Проверяю сам раз в полчаса, быстрее: "
+                        "«📱 Открыть браузер» в «Автопилоте».")
     elif (sent_today is not None and sent_today >= pilot.daily_limit
           and pilot.effective_mode == autopilot.MODE_AUTO):
         warnings.append("⚠️ Лимит на сегодня исчерпан. Дальше готовлю черновики.")
     elif pilot.queued and pilot.effective_mode == autopilot.MODE_AUTO:
-        warnings.append(f"⏳ В очереди откликов: {pilot.queued}. Отправлю сам, когда Freelancehunt снова примет ставки.")
+        warnings.append(f"⏳ В очереди откликов: {pilot.queued}. Отправлю сам, подробности в «⏳ Очередь».")
     if warnings:
         lines += ["", *warnings]
     return "\n".join(lines)
@@ -676,9 +781,12 @@ def _bulk_items(items: list[tuple[Project, str]]) -> list[str]:
 
 
 def format_bulk_summary(*, sent: int, needs: list[tuple[Project, str]], failed: list[tuple[Project, str]],
-                        skipped: int = 0, stopped: str = "", left: int = 0) -> str:
+                        skipped: int = 0, stopped: str = "", left: int = 0,
+                        queued: list[tuple[Project, str]] | None = None) -> str:
     lines = ["⚡ <b>Отклики отправлены</b>" if sent else "⚡ <b>Ни один отклик не ушёл</b>",
              f"✅ Отправлено: <b>{sent}</b>"]
+    if queued:
+        lines += ["", f"⏳ В очереди, отправлю сам: <b>{len(queued)}</b>", *_bulk_items(queued)]
     if needs:
         lines += ["", f"✍️ Нужен ты: <b>{len(needs)}</b>", *_bulk_items(needs)]
     if failed:

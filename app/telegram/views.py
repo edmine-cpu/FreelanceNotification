@@ -32,7 +32,8 @@ def main_view(settings: Settings, *, active: bool = True, pause_until: float | N
         manual_today=manual_today if owner else None,
         todo=todo if owner else None, ai_on=settings.ai_active, balance=balance if owner else None,
     )
-    return text, keyboards.main_keyboard(owner=owner, active=active, todo=todo)
+    return text, keyboards.main_keyboard(owner=owner, active=active, todo=todo,
+                                         queued=pilot.queued if owner and pilot is not None else None)
 
 
 def start_view(settings: Settings) -> View:

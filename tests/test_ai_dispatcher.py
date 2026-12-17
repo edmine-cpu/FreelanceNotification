@@ -154,17 +154,52 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_place_bid_failure_keeps_bid_unsent(self):
         from app.browser import BidSubmitError
-        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("session", "Сессия Freelancehunt истекла.")))
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("rejected", "Freelancehunt не принял ставку.")))
         self.dp["bidder"] = bidder
         await self.feed(callback="gen:42")
         await self.feed(callback=self.latest_callback("place:42:"))
         self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
         failed = self.session.requests[-1]
-        self.assertIn("Отклик не отправлен</b>: нужна проверка Cloudflare или вход в Freelancehunt", failed.text)
+        self.assertIn("Отклик не отправлен</b>: Freelancehunt не принял ставку", failed.text)
         self.assertIn("<pre>Вариант 1", failed.text)
         buttons = [b.callback_data for row in failed.reply_markup.inline_keyboard for b in row]
         self.assertEqual(buttons[0], self.latest_callback("place:42:"))
         self.assertIn("sent:42", buttons)
+        self.assertNotIn("autopilot_queue", await self.owner.store.prefs())
+
+    async def test_place_bid_stopped_by_the_check_waits_in_the_queue(self):
+        from app.browser import BidSubmitError
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("session", "Freelancehunt показал проверку Cloudflare.")),
+                      site_limit_until=Mock(return_value=0), sent_today=Mock(return_value=0))
+        self.dp["bidder"] = bidder
+        await self.feed(callback="gen:42")
+        place = self.latest_callback("place:42:")
+        await self.feed(callback=place)
+        self.assertFalse(self.store.bid_sent(AI_OWNER_ID, "42"))
+        queued = self.session.requests[-1]
+        self.assertIn("В очереди, отправлю сам после проверки", queued.text)
+        self.assertIn("<pre>Вариант 1", queued.text)
+        self.assertEqual(queued.reply_markup.inline_keyboard[0][0].callback_data, place)
+        prefs = await self.owner.store.prefs()
+        self.assertEqual([(i["id"], i["why"], i["src"]) for i in prefs["autopilot_queue"]],
+                         [("42", "session", "manual")])
+        self.assertEqual(prefs["autopilot_blocked"], "session")
+
+        await self.feed(callback="ap:queue")
+        screen = self.session.requests[-2]
+        self.assertIn("Очередь откликов</b>: 1", screen.text)
+        self.assertIn("New project", screen.text)
+        self.assertIn("проверка Cloudflare или вход", screen.text)
+        self.assertIn("Проверяю сам раз в 30 мин", screen.text)
+        buttons = [b.callback_data for row in screen.reply_markup.inline_keyboard for b in row]
+        self.assertIn("ap:queue:go", buttons)
+        await self.feed(callback="ap:queue:del:42")
+        self.assertNotIn("autopilot_queue", await self.owner.store.prefs())
+        self.assertIn("Очередь откликов пуста", self.session.requests[-2].text)
+
+        bidder.submit = AsyncMock()
+        await self.feed(callback=place)
+        self.assertTrue(self.store.bid_sent(AI_OWNER_ID, "42"))
 
     async def test_generate_and_place_posts_complete_bid(self):
         bidder = Mock(submit=AsyncMock())
