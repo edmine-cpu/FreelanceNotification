@@ -64,6 +64,7 @@ async def handle_noop(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == keyboards.CALLBACK_HIDE)
 async def handle_hide(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
+    common.forget_main(callback.message.chat.id, callback.message.message_id)
     try:
         await callback.message.delete()
     except TelegramAPIError:
@@ -84,7 +85,7 @@ async def handle_start_menu(callback: CallbackQuery, settings: Settings, store: 
     if not await ensure_allowed(callback, settings):
         return
     await state.clear()
-    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
+    await common.edit_main(callback, await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
     await callback.answer()
 
 
@@ -114,7 +115,7 @@ async def handle_pause(callback: CallbackQuery, settings: Settings, store: State
                 return
             await store.pause(time.time() + minutes * 60)
             notice = "Пауза: " + formatting.duration(minutes * 60)
-    await edit(callback, *await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
+    await common.edit_main(callback, await common.main_view(settings, store, bidder, callback.from_user.id, ai_store))
     await callback.answer(notice)
 
 

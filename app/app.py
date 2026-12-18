@@ -17,6 +17,7 @@ from app.rates import RatesProvider
 from app.source import FreelancehuntSource
 from app.storage.users import UserContext, UserRegistry
 from app.telegram import build_bot, build_dispatcher, setup_commands
+from app.telegram.menu_refresh import MenuRefresher
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +106,9 @@ async def run(settings: Settings) -> None:
     # Best-effort: a failing outcome check never stops the bot.
     tracker_task = asyncio.create_task(
         OutcomeTracker(bot, source, ai_store, AI_OWNER_ID).run(stop_event), name="bid-outcomes")
+    # Best-effort too: redraws the open main screens from local data every minute.
+    menu_task = asyncio.create_task(
+        MenuRefresher(bot, registry, bidder=bidder, ai_store=ai_store).run(stop_event), name="menu-refresh")
 
     stop_task = asyncio.create_task(stop_event.wait(), name="shutdown-wait")
     done, _ = await asyncio.wait(
@@ -124,7 +128,12 @@ async def run(settings: Settings) -> None:
             log.exception("task %s exited with error", task.get_name())
 
     tracker_task.cancel()
-    await asyncio.gather(polling_task, notifier_task, tracker_task, return_exceptions=True)
+    try:
+        # Let it save which messages show the main screen, for the next start.
+        await asyncio.wait_for(menu_task, timeout=5)
+    except Exception:
+        menu_task.cancel()
+    await asyncio.gather(polling_task, notifier_task, tracker_task, menu_task, return_exceptions=True)
     stop_task.cancel()
 
     pending = list(ai_store.flights.values())

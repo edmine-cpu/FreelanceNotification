@@ -29,7 +29,7 @@ async def handle_start(
         await common.send_panel(message, store, views.welcome_view(settings), keep_command=True)
     else:
         await common.send_panel(
-            message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store))
+            message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store), main=True)
     log.info("sent the main screen to chat %s", message.chat.id)
 
 
@@ -39,7 +39,7 @@ async def handle_menu(
 ) -> None:
     await state.clear()
     await common.send_panel(
-        message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store))
+        message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store), main=True)
 
 
 handle_help = handle_settings = handle_menu
@@ -58,10 +58,10 @@ async def handle_pause(
 ) -> None:
     await state.clear()
     if await store.is_active():
-        view = (formatting.PAUSE_SCREEN, keyboards.pause_keyboard())
+        await common.send_panel(message, store, (formatting.PAUSE_SCREEN, keyboards.pause_keyboard()))
     else:
-        view = await common.main_view(settings, store, bidder, message.chat.id, ai_store)
-    await common.send_panel(message, store, view)
+        await common.send_panel(
+            message, store, await common.main_view(settings, store, bidder, message.chat.id, ai_store), main=True)
 
 
 @router.message(Command("projects"))

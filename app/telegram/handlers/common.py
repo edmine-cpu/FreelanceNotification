@@ -31,6 +31,27 @@ _TODO: dict[int, tuple[float, int]] = {}
 _TODO_TTL = 30 * 60
 
 
+# Messages that show the main screen now, chat id -> message id: they are
+# redrawn every minute from local data. Kept in prefs too (MAIN_PANEL_PREF),
+# so the refresh goes on after a restart; DIRTY holds chats not saved yet.
+MAIN_PANELS: dict[int, int] = {}
+DIRTY_PANELS: set[int] = set()
+MAIN_PANEL_PREF = "main_panel_id"
+
+
+def mark_main(chat_id: int, message_id: int | None) -> None:
+    if isinstance(message_id, int) and MAIN_PANELS.get(chat_id) != message_id:
+        MAIN_PANELS[chat_id] = message_id
+        DIRTY_PANELS.add(chat_id)
+
+
+def forget_main(chat_id: int, message_id: int | None = None) -> None:
+    """The message shows another screen now; without message_id, any panel of the chat."""
+    if chat_id in MAIN_PANELS and (message_id is None or MAIN_PANELS[chat_id] == message_id):
+        del MAIN_PANELS[chat_id]
+        DIRTY_PANELS.add(chat_id)
+
+
 def remember_todo(user_id: int, count: int) -> None:
     _TODO[user_id] = (time.monotonic(), count)
 
@@ -89,7 +110,9 @@ def manual_today(bidder) -> int | None:
 
 async def edit(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None,
                *, parse_mode: str | None = "HTML") -> bool:
-    """Redraw the message the button belongs to."""
+    """Redraw the message the button belongs to. The caller marks it with
+    mark_main when the new screen is the main one."""
+    forget_main(callback.message.chat.id, callback.message.message_id)
     try:
         await callback.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode,
                                          disable_web_page_preview=True)
@@ -112,15 +135,19 @@ async def delete(message: Message) -> bool:
     return True
 
 
-async def send_panel(message: Message, store: StateStore, view: views.View, *, keep_command: bool = False) -> None:
+async def send_panel(message: Message, store: StateStore, view: views.View, *, keep_command: bool = False,
+                     main: bool = False) -> int | None:
     """Answer a command with a fresh panel and remove the previous one, so the
-    chat keeps a single navigation message."""
+    chat keeps a single navigation message. main: the panel is the main screen."""
     text, markup = view
     try:
         sent = await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
     except TelegramAPIError:
         log.exception("failed to send the panel")
-        return
+        return None
+    forget_main(message.chat.id)
+    if main:
+        mark_main(message.chat.id, sent.message_id)
     previous = (await store.prefs()).get("panel_id")
     await store.update_prefs(panel_id=sent.message_id)
     if isinstance(previous, int) and previous != sent.message_id:
@@ -130,6 +157,7 @@ async def send_panel(message: Message, store: StateStore, view: views.View, *, k
             pass
     if not keep_command:
         await delete(message)
+    return sent.message_id
 
 
 async def show(event: CallbackQuery | Message, store: StateStore, view: views.View) -> None:
@@ -155,7 +183,14 @@ async def main_view(settings: Settings, store: StateStore, bidder, user_id: int,
         manual_today=manual_today(bidder) if owner else None,
         todo=todo_count(user_id) if owner else None,
         balance=balance_info(prefs, ai_store) if owner and settings.ai_active else None,
+        updated=time.time(),
     )
+
+
+async def edit_main(callback: CallbackQuery, view: views.View) -> None:
+    """Redraw the button's message as the main screen and keep it refreshed."""
+    if await edit(callback, *view):
+        mark_main(callback.message.chat.id, callback.message.message_id)
 
 
 async def ensure_allowed(callback: CallbackQuery, settings: Settings) -> bool:

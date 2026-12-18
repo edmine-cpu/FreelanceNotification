@@ -420,9 +420,12 @@ def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str
 def format_main(*, categories: int, muted: int, active: bool, pause_until: float | None = None,
                 pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
                 manual_today: int | None = None, todo: int | None = None, ai_on: bool = True,
-                now: float | None = None, balance: dict | None = None) -> str:
-    """pilot is None for a subscriber: the screen then has no bid lines."""
+                now: float | None = None, balance: dict | None = None,
+                updated: float | None = None, tz: str | None = None) -> str:
+    """pilot is None for a subscriber: the screen then has no bid lines.
+    updated: when the numbers were read; the screen redraws itself every minute."""
     now = time.time() if now is None else now
+    footer = [] if updated is None else ["", f"<i>🔄 Обновлено в {updated_at(updated, tz)}, обновляю раз в минуту</i>"]
     if not active:
         head = _pause_line(pause_until, now)
     elif categories:
@@ -435,7 +438,7 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
             lines.append("\nНовые проекты из твоих категорий приходят в этот чат.")
         if muted:
             lines.append(f"🔕 Без уведомлений: {categories_count(muted)}")
-        return "\n".join(lines)
+        return "\n".join(lines + footer)
     lines.append("")
     lines.append(f"⚡ Автопилот: <b>{autopilot_state(pilot, now)}</b>")
     if sent_today is not None:
@@ -469,7 +472,15 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
         warnings.append(f"⏳ В очереди откликов: {pilot.queued}. Отправлю сам, подробности в «⏳ Очередь».")
     if warnings:
         lines += ["", *warnings]
-    return "\n".join(lines)
+    return "\n".join(lines + footer)
+
+
+def updated_at(ts: float, tz: str | None) -> str:
+    try:
+        zone = ZoneInfo(tz or "Europe/Kyiv")
+    except Exception:
+        zone = ZoneInfo("Europe/Kyiv")
+    return datetime.fromtimestamp(ts, zone).strftime("%H:%M:%S")
 
 
 def format_welcome(category_label: str) -> str:
