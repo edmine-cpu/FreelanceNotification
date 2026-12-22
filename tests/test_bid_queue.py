@@ -1,5 +1,7 @@
 import asyncio
+import sqlite3
 import unittest
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +12,7 @@ from app.ai.policy import AI_OWNER_ID
 from app.browser import BidSubmitError, BrowserBidder, remote_link, site_limit
 from app.browser.freelancehunt import BidOrder
 from app.projects import Project
-from app.telegram import bid_queue
+from app.telegram import bid_queue, formatting
 
 URL = "https://freelancehunt.com/project/x/{}.html"
 
@@ -84,7 +86,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         bidder.submit.assert_not_awaited()
         self.assertEqual(self.store.data["autopilot_blocked"], "session")
         self.assertEqual(len(self.store.data["autopilot_queue"]), 1)
-        self.assertIn("Вход ещё не работает", text)
+        self.assertIn("Cloudflare не пропускает автоматическую отправку", text)
 
     async def test_check_again_midway_keeps_the_rest(self):
         bidder = Mock(close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
@@ -299,6 +301,48 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.reason, "session")
             self.assertEqual(bidder.remote_password(), "Ab12Cd34")
             self.assertEqual(await bidder.check_session(), "браузер для проверки ещё открыт.")
+
+    def test_renewed_profile_keeps_the_sign_in_and_drops_cloudflare_cookies(self):
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            (profile / "Default").mkdir(parents=True)
+            (profile / "Default" / "History").write_text("x")
+            with closing(sqlite3.connect(profile / "Default" / "Cookies")) as db:
+                db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
+                db.executemany("INSERT INTO cookies VALUES (?, ?, ?)", [
+                    ("freelancehunt.com", "rmt2", b"login"), (".freelancehunt.com", "cf_clearance", b"a"),
+                    (".freelancehunt.com", "_cfuvid", b"b"), (".cloudflare.com", "cf_clearance", b"c")])
+                db.commit()
+            BrowserBidder(profile)._renew_profile()
+            with closing(sqlite3.connect(profile / "Default" / "Cookies")) as db:
+                self.assertEqual(db.execute("SELECT name, encrypted_value FROM cookies").fetchall(),
+                                 [("rmt2", b"login")])
+            self.assertFalse((profile / "Default" / "History").exists())
+            self.assertTrue((Path(tmp) / "freelancehunt.old" / "Default" / "History").exists())
+            self.assertFalse((Path(tmp) / "freelancehunt.new").exists())
+
+    def test_profile_stays_in_use_when_it_cannot_be_renewed(self):
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            (profile / "Default").mkdir(parents=True)
+            (profile / "Default" / "Cookies").write_text("not a database, long enough to be read as one" * 30)
+            with self.assertLogs("app.browser.freelancehunt", "ERROR"):
+                BrowserBidder(profile)._renew_profile()
+            self.assertTrue((profile / "Default" / "Cookies").exists())
+
+    async def test_dead_link_is_removed_when_the_browser_closes_on_time(self):
+        bot = Mock(edit_message_text=AsyncMock())
+        bidder = Mock(remote_password=Mock(return_value="Ab12Cd34"))
+        with patch.object(bid_queue, "REMOTE_MINUTES", 0), patch.object(bid_queue, "resume", AsyncMock()) as resume:
+            await bid_queue._close_on_time(bot, 7, "Ab12Cd34", 55, bidder=bidder)
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 55)
+            self.assertNotIn("reply_markup", bot.edit_message_text.await_args.kwargs)
+            resume.assert_awaited_once()
+            await bid_queue._close_on_time(bot, 7, "closed earlier", 56, bidder=bidder)
+        bot.edit_message_text.assert_awaited_once()
+
+    def test_an_expired_sign_in_still_asks_to_open_the_browser(self):
+        self.assertIn("Открой браузер ещё раз", formatting.resume_failed("Сессия Freelancehunt истекла."))
 
 
 if __name__ == "__main__":

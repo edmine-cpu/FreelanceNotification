@@ -9,6 +9,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from app import autopilot
+from app.browser import CLOUDFLARE_CHECK
 from app.projects import Category, Project
 
 MAX_DESC = 300
@@ -250,10 +251,18 @@ def remote_opened(minutes: int, queued: int) -> str:
 
 
 REMOTE_CLOSED = "Браузер закрыт. Автопилот по-прежнему ждёт проверки."
+REMOTE_EXPIRED = "📱 Браузер закрылся по времени, старая ссылка больше не работает."
 
 
 def resume_failed(problem: str, *, timed_out: bool = False) -> str:
     head = "Браузер закрылся по времени. " if timed_out else ""
+    if problem == CLOUDFLARE_CHECK:
+        # Passing it again in the open browser does not help: the refusal is for the bot's own run.
+        return ("⚠️ <b>Cloudflare не пропускает автоматическую отправку</b>\n"
+                f"{head}Даже если в браузере сайт открылся, самого бота он сейчас отклоняет. "
+                "Проходить проверку ещё раз не нужно.\n\n"
+                "Отклики из очереди можно отправить самому: текст и ссылка есть в сообщении проекта. "
+                "В режиме «Авто» я продолжу проверять сам и напишу, когда отправка заработает.")
     return ("⚠️ <b>Вход ещё не работает</b>\n"
             f"{head}{html.escape(problem)}\n\n"
             "Открой браузер ещё раз. Очередь откликов сохранена.")

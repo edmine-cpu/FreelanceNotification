@@ -134,16 +134,21 @@ async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai
     REMOTE_MINUTES and check the sign-in then, in case "Done" was not pressed."""
     password = await bidder.open_remote()
     queued = len(_items(await store.prefs()))
-    await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
+    message = await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
                            reply_markup=keyboards.remote_screen_keyboard(remote_link(settings.fh_remote_url, password)),
                            parse_mode="HTML")
-    start(_close_on_time(bot, chat_id, password, user_id=user_id, store=store, settings=settings,
+    start(_close_on_time(bot, chat_id, password, message.message_id, user_id=user_id, store=store, settings=settings,
                          bidder=bidder, ai_store=ai_store, source=source))
 
 
-async def _close_on_time(bot, chat_id, password: str, **deps) -> None:
+async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -> None:
     await asyncio.sleep(REMOTE_MINUTES * 60)
     if deps["bidder"].remote_password() == password:
+        # The link dies with the browser: do not leave its button in the chat.
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=formatting.REMOTE_EXPIRED)
+        except Exception:
+            log.warning("could not remove the closed browser's link in %s", chat_id)
         await resume(bot, chat_id, timed_out=True, **deps)
 
 

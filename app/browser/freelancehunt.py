@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import sqlite3
 import string
 import tempfile
 import time
@@ -61,6 +63,8 @@ REMOTE_PORT = 6080
 REMOTE_MINUTES = 15
 _REMOTE_DISPLAY = ":98"
 _NOVNC = "/usr/share/novnc"
+# What the browser met when Freelancehunt answered with the Cloudflare check.
+CLOUDFLARE_CHECK = "Freelancehunt показал проверку Cloudflare."
 _REMOTE_BUSY = "Сейчас открыт браузер для проверки, отклик отправлю после неё."
 
 
@@ -361,6 +365,7 @@ class BrowserBidder:
                                             "-passwdfile", f"rm:{secret}"))
                 helpers.append(await _spawn("websockify", "--web", _NOVNC, f"0.0.0.0:{REMOTE_PORT}",
                                             "localhost:5900"))
+                await asyncio.to_thread(self._renew_profile)
                 self._clear_stale_lock()
                 chrome = await _spawn(
                     await self._chrome_path(), "--no-sandbox", f"--user-data-dir={self._profile}",
@@ -415,6 +420,36 @@ class BrowserBidder:
                 xvfb.terminate()
                 await xvfb.wait()
 
+    def _renew_profile(self) -> None:
+        """A clean Chromium profile with the same cookies, so the sign-in stays.
+        In a profile that has met the check many times Cloudflare repeats it after
+        every pass; in a clean one the owner gets through. Cloudflare's own cookies
+        are left out: they are passes of earlier checks. The previous profile is
+        kept next to it as <name>.old; when anything fails, it stays in use."""
+        cookies = self._profile / "Default" / "Cookies"
+        if not cookies.exists():
+            return
+        fresh = self._profile.with_name(f"{self._profile.name}.new")
+        old = self._profile.with_name(f"{self._profile.name}.old")
+        try:
+            shutil.rmtree(fresh, ignore_errors=True)
+            (fresh / "Default").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(cookies)) as source, \
+                    contextlib.closing(sqlite3.connect(fresh / "Default" / "Cookies")) as target:
+                source.backup(target)
+                target.execute("DELETE FROM cookies WHERE name IN ('cf_clearance', '_cfuvid', '__cf_bm')"
+                               " OR host_key LIKE '%cloudflare.com'")
+                target.commit()
+            shutil.rmtree(old, ignore_errors=True)
+            self._profile.rename(old)
+            try:
+                fresh.rename(self._profile)
+            except OSError:
+                old.rename(self._profile)
+                raise
+        except (OSError, sqlite3.Error):
+            log.exception("could not renew the browser profile, using it as is")
+
     def _clear_stale_lock(self) -> None:
         # The previous Chromium ran in another container (the sign-in helper or
         # an older bot), so its lock is stale; this process holds self._lock.
@@ -457,7 +492,7 @@ class BrowserBidder:
         response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         title = (await page.title()).lower()
         if (response is not None and response.status in (403, 503)) or any(t in title for t in _CHALLENGE_TITLES):
-            raise BidSubmitError("session", "Freelancehunt показал проверку Cloudflare.")
+            raise BidSubmitError("session", CLOUDFLARE_CHECK)
         if "/login" in page.url or await page.locator("input[type=password]").count():
             raise BidSubmitError("session", "Сессия Freelancehunt истекла.")
         if not want_form:
