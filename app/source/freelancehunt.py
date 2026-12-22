@@ -103,6 +103,10 @@ class FreelancehuntSource:
                 self._my_bids = await self._read_my_bids(published_ts)
             return project_id in self._my_bids[2]
 
+    def forget_my_bids(self) -> None:
+        """The next has_my_bid reads the account's bids anew."""
+        self._my_bids = None
+
     async def _read_my_bids(self, since_ts: int) -> tuple[float, int, set[str]]:
         ids: set[str] = set()
         oldest = int(time.time())

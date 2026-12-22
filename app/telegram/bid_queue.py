@@ -10,7 +10,7 @@ import logging
 import time
 
 from app import autopilot
-from app.browser import REMOTE_MINUTES, BidSubmitError, order_from_bid, remote_link
+from app.browser import REMOTE_MINUTES, BidSubmitError, order_from_bid, prepared_bid, remote_link
 from app.telegram import formatting, keyboards, views
 from app.telegram.bid_status import bid_placed
 from app.telegram.handlers.common import PLACING, bid_sent_now, render
@@ -132,13 +132,60 @@ def start(coro) -> None:
 async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None) -> None:
     """Open the remote browser and send its link; close it on its own after
     REMOTE_MINUTES and check the sign-in then, in case "Done" was not pressed."""
-    password = await bidder.open_remote()
-    queued = len(_items(await store.prefs()))
+    # What was sent before this visit leaves the queue first and is not counted as sent in it.
+    await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings, ai_store=ai_store, source=source)
+    await _drop_stale(user_id, store, ai_store)
+    bids = await _prepared(user_id, store, ai_store)
+    password = await bidder.open_remote(bids)
+    queued = len(bids)
     message = await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
                            reply_markup=keyboards.remote_screen_keyboard(remote_link(settings.fh_remote_url, password)),
                            parse_mode="HTML")
     start(_close_on_time(bot, chat_id, password, message.message_id, user_id=user_id, store=store, settings=settings,
                          bidder=bidder, ai_store=ai_store, source=source))
+
+
+async def _drop_stale(user_id: int, store, ai_store) -> None:
+    """Too old bids and gone projects leave the queue, as in _drain."""
+    now = time.time()
+    for item in _items(await store.prefs()):
+        project = await store.find_project(item["id"]) or await store.find_project(item["id"], manual=True)
+        if (project is None or ai_store.bid(user_id, item["id"], item["v"]) is None
+                or now - item.get("at", now) > MAX_AGE):
+            await remove(store, item["id"])
+
+
+async def _prepared(user_id: int, store, ai_store) -> list[dict]:
+    """The queued bids for the remote browser: the owner finds them in the form."""
+    bids = []
+    for item in _items(await store.prefs()):
+        project = await store.find_project(item["id"]) or await store.find_project(item["id"], manual=True)
+        result = ai_store.bid(user_id, item["id"], item["v"])
+        if project is None or result is None:
+            continue
+        try:
+            bids.append(prepared_bid(project.id, project.title, order_from_bid(project.url, result)))
+        except BidSubmitError as exc:
+            log.warning("queued bid on project %s is not ready for the form: %s", project.id, exc)
+    return bids
+
+
+async def _settle(bot, chat_id, *, user_id: int, store, settings, ai_store, source) -> int:
+    """Bids the owner has sent are found among the account's bids, marked as
+    sent and leave the queue. How many."""
+    if hasattr(source, "forget_my_bids"):
+        source.forget_my_bids()
+    tz = getattr(settings, "ai_cost_timezone", None)
+    found = 0
+    for item in _items(await store.prefs()):
+        project = await store.find_project(item["id"]) or await store.find_project(item["id"], manual=True)
+        result = ai_store.bid(user_id, item["id"], item["v"])
+        if project is None or result is None or not await bid_placed(ai_store, source, user_id, project):
+            continue
+        found += 1
+        await remove(store, item["id"])
+        await render(bot, chat_id, item.get("msg"), views.sent_view(project, result, tz), fallback=False)
+    return found
 
 
 async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -> None:
@@ -160,11 +207,19 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         return
     _RUNNING.add(user_id)
     try:
-        await bidder.close_remote()
+        visited = await bidder.close_remote()
+        placed = await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings,
+                               ai_store=ai_store, source=source)
+        if visited and placed:
+            bidder.note_manual(placed)
+            for _ in range(placed):
+                bid_sent_now(user_id)
         problem = await bidder.check_session()
         if problem:
             await store.update_prefs(autopilot_blocked="session")
-            await _say(bot, chat_id, formatting.resume_failed(problem, timed_out=timed_out),
+            await _drop_stale(user_id, store, ai_store)
+            left = len(_items(await store.prefs()))
+            await _say(bot, chat_id, formatting.resume_failed(problem, timed_out=timed_out, placed=placed, left=left),
                        keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
             return
         await store.update_prefs(autopilot_blocked=None)
@@ -294,7 +349,7 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
     await store.update_prefs(**{QUEUE_KEY: keep or None})
     news = bool(sent or failed)
     if keep and (await store.prefs()).get("autopilot_blocked"):
-        return (formatting.resume_failed(stopped) + f"\nИз очереди успел отправить: {sent}.",
+        return (formatting.resume_failed(stopped, left=len(keep)) + f"\nИз очереди успел отправить: {sent}.",
                 keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)), news or not was_blocked)
     return (formatting.resume_done(sent=sent, failed=failed, skipped=skipped, stopped=stopped, left=len(keep),
                                    timed_out=timed_out, resumed=resumed),

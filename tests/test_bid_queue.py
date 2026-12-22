@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import unittest
 from contextlib import closing
@@ -9,8 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.ai.policy import AI_OWNER_ID
-from app.browser import BidSubmitError, BrowserBidder, remote_link, site_limit
+from app.browser import BidSubmitError, BrowserBidder, order_from_bid, prepared_bid, remote_link, site_limit
 from app.browser.freelancehunt import BidOrder
+from app.browser.prefill import write_extension
 from app.projects import Project
 from app.telegram import bid_queue, formatting
 
@@ -340,6 +342,54 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             resume.assert_awaited_once()
             await bid_queue._close_on_time(bot, 7, "closed earlier", 56, bidder=bidder)
         bot.edit_message_text.assert_awaited_once()
+
+    async def test_owner_finds_the_queue_in_the_form_and_sent_bids_are_marked(self):
+        now = int(bid_queue.time.time())
+        store = Store({"autopilot_blocked": "session", "autopilot_queue": [
+            {"id": pid, "v": f"v{pid}", "msg": 100 + n, "at": now - age} for n, (pid, age) in enumerate(
+                [("1", 0), ("2", 0), ("3", 0), ("old", 4 * 86400), ("gone", 0)])]})
+        on_site = {"1"}
+        marked = set()
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)),
+                        bid_sent=Mock(side_effect=lambda user, pid: pid in marked),
+                        mark_bid_sent=Mock(side_effect=lambda user, pid: marked.add(pid)))
+        source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid in on_site))
+        bidder = Mock(open_remote=AsyncMock(return_value="Ab12Cd34"), close_remote=AsyncMock(return_value=True),
+                      check_session=AsyncMock(return_value="Freelancehunt показал проверку Cloudflare."))
+        settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv")
+        deps = dict(user_id=AI_OWNER_ID, store=store, settings=settings, bidder=bidder, ai_store=ai_store,
+                    source=source)
+        bot = AsyncMock()
+        with patch.object(bid_queue, "start", lambda coro: coro.close()):
+            await bid_queue.open_screen(bot, 7, **deps)
+        # "1" was already on the site: neither offered nor counted as sent in this visit.
+        self.assertEqual([b["id"] for b in bidder.open_remote.await_args.args[0]], ["2", "3"])
+        text = bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Откликов готово: <b>2</b>", text)
+        self.assertIn("Через 15 мин.", text)
+        on_site.add("2")
+        await bid_queue.resume(bot, 7, **deps)
+        bidder.note_manual.assert_called_once_with(1)
+        self.assertEqual([i["id"] for i in store.data["autopilot_queue"]], ["3"])
+        text = bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Отправлено тобой: 1", text)
+        self.assertIn("Ждут отправки: <b>1</b>", text)
+        self.assertEqual(marked, {"1", "2"})
+
+    def test_prepared_bid_has_a_price_for_every_form_currency(self):
+        order = order_from_bid(URL.format(1), bid("1"))
+        prepared = prepared_bid("1", "</script> CRM", order)
+        self.assertEqual((prepared["amounts"]["USD"], prepared["days"]), ("300", 4))
+        self.assertEqual(prepared["amounts"]["UAH"], "12500")
+        self.assertNotIn("EUR", prepared["amounts"])  # no rate in the snapshot
+        with TemporaryDirectory() as tmp:
+            write_extension(Path(tmp) / "x", [prepared])
+            data = (Path(tmp) / "x" / "bids.js").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(data.removeprefix("const BIDS = ").rstrip(";\n")), [prepared])
+            fill = (Path(tmp) / "x" / "fill.js").read_text(encoding="utf-8")
+        # The owner sends the bid, not the helper.
+        for forbidden in (".click(", ".submit(", "requestSubmit"):
+            self.assertNotIn(forbidden, fill)
 
     def test_an_expired_sign_in_still_asks_to_open_the_browser(self):
         self.assertIn("Открой браузер ещё раз", formatting.resume_failed("Сессия Freelancehunt истекла."))

@@ -29,6 +29,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.ai.pricing import _STEPS, round_up
+from app.browser.prefill import write_extension
 
 log = logging.getLogger(__name__)
 
@@ -189,6 +190,17 @@ def form_amount(order: BidOrder, form_currency: str) -> Decimal:
     return round_up(value, _STEPS.get(form_currency, Decimal("1")))
 
 
+def prepared_bid(project_id: str, title: str, order: BidOrder) -> dict:
+    """An order as the remote browser's helper needs it: the price in every
+    currency a form may ask for."""
+    amounts = {}
+    for currency in dict.fromkeys([order.currency, *_STEPS]):
+        with contextlib.suppress(BidSubmitError):
+            amounts[currency] = _plain(form_amount(order, currency))
+    return {"id": project_id, "url": order.url, "title": title, "comment": order.comment,
+            "days": order.days, "amounts": amounts}
+
+
 def remote_link(base_url: str, password: str) -> str:
     """The noVNC page that connects at once. The password is in the fragment,
     so it never reaches the server's logs."""
@@ -202,6 +214,7 @@ class _Remote:
     deadline: float
     chrome: asyncio.subprocess.Process
     helpers: list[asyncio.subprocess.Process]
+    extension: Path | None = None
 
 
 async def _spawn(*args: str, env: dict | None = None) -> asyncio.subprocess.Process:
@@ -256,6 +269,14 @@ class BrowserBidder:
     def manual_today(self) -> int:
         """How many of today's bids the owner sent with a button, not the autopilot."""
         return self._sent.get(time.strftime("%Y-%m-%d") + _MANUAL, 0)
+
+    def note_manual(self, count: int) -> None:
+        """Bids the owner sent in the remote browser count in today's limit too."""
+        if count > 0:
+            day = time.strftime("%Y-%m-%d")
+            self._sent = {day: self._sent.get(day, 0) + count,
+                          day + _MANUAL: self._sent.get(day + _MANUAL, 0) + count}
+            self._save_sent()
 
     def site_limit_until(self) -> float:
         """When Freelancehunt's own daily cap lifts; 0 or the past when it does not hold."""
@@ -342,9 +363,10 @@ class BrowserBidder:
         """The open remote screen's password, None when it is closed."""
         return self._remote.password if self._remote is not None else None
 
-    async def open_remote(self, url: str = CHECK_URL) -> str:
+    async def open_remote(self, bids: list[dict] | None = None) -> str:
         """Start Chromium on the bot's profile with a screen shared over noVNC;
-        returns the one-time password. A second call returns the same one."""
+        returns the one-time password. A second call returns the same one.
+        bids: prepared bids (prepared_bid) the owner finds written in the form."""
         async with self._lock:
             if self._remote is not None:
                 return self._remote.password
@@ -352,6 +374,7 @@ class BrowserBidder:
             password = "".join(secrets.choice(alphabet) for _ in range(8))  # VNC reads 8 characters
             helpers: list[asyncio.subprocess.Process] = []
             chrome = None
+            extension = None
             try:
                 helpers.append(await _spawn("Xvfb", _REMOTE_DISPLAY, "-screen", "0", "1280x900x24",
                                             "-nolisten", "tcp"))
@@ -367,10 +390,16 @@ class BrowserBidder:
                                             "localhost:5900"))
                 await asyncio.to_thread(self._renew_profile)
                 self._clear_stale_lock()
+                helper_args = []
+                if bids:
+                    extension = Path(tempfile.mkdtemp(prefix="bids-"))
+                    write_extension(extension, bids)
+                    helper_args = [f"--disable-extensions-except={extension}", f"--load-extension={extension}"]
                 chrome = await _spawn(
                     await self._chrome_path(), "--no-sandbox", f"--user-data-dir={self._profile}",
                     "--password-store=basic", "--disable-dev-shm-usage", "--no-first-run",
-                    "--no-default-browser-check", "--window-position=0,0", "--window-size=1280,900", url,
+                    "--no-default-browser-check", "--window-position=0,0", "--window-size=1280,900", *helper_args,
+                    bids[0]["url"] if bids else CHECK_URL,
                     env={**os.environ, "DISPLAY": _REMOTE_DISPLAY})
                 await asyncio.sleep(2)
                 if any(proc.returncode is not None for proc in [chrome, *helpers]):
@@ -379,8 +408,10 @@ class BrowserBidder:
                 log.exception("could not open the remote screen")
                 for proc in [p for p in (chrome,) if p] + helpers[::-1]:
                     await _stop(proc, 5)
+                if extension is not None:
+                    shutil.rmtree(extension, ignore_errors=True)
                 raise BidSubmitError("failed", "Не получилось открыть браузер на сервере.") from None
-            self._remote = _Remote(password, time.time() + REMOTE_MINUTES * 60, chrome, helpers)
+            self._remote = _Remote(password, time.time() + REMOTE_MINUTES * 60, chrome, helpers, extension)
             log.info("remote screen opened for %s min", REMOTE_MINUTES)
             return password
 
@@ -394,6 +425,8 @@ class BrowserBidder:
             await _stop(remote.chrome, 20)
             for proc in reversed(remote.helpers):
                 await _stop(proc, 5)
+            if remote.extension is not None:
+                shutil.rmtree(remote.extension, ignore_errors=True)
             self._remote = None
             log.info("remote screen closed")
             return True
