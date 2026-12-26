@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +20,7 @@ URL = "https://freelancehunt.com/project/x/1.html"
 
 
 def project(skill_id=180):
-    return Project("1", URL, "CRM", "", "", "", "", 0, skill_id=skill_id)
+    return Project("1", URL, "CRM", "", "", "", "", int(time.time()), skill_id=skill_id)
 
 
 def bid():
@@ -258,7 +259,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_count, 1)
 
     async def test_queue_waits_for_the_cap_and_goes_out_after_it(self):
-        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "at": 2_000_000_000}]}
+        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "published_ts": int(time.time()), "at": 2_000_000_000}]}
 
         async def update(**values):
             self.prefs.update(values)
@@ -319,7 +320,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         bid_queue._RECHECKED.pop(AI_OWNER_ID, None)
 
     async def test_a_failed_bid_is_retried_after_its_pause(self):
-        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "at": 2_000_000_000,
+        self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "published_ts": int(time.time()), "at": 2_000_000_000,
                                            "why": "failed", "tries": 1, "next": 4_000_000_000}]}
         store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock())
         bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=0),

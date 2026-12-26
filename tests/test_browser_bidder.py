@@ -1,4 +1,5 @@
 import asyncio
+import time
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ URL = "https://freelancehunt.com/project/x/1.html"
 
 
 def project():
-    return Project("1", URL, "CRM", "", "", "", "", 0)
+    return Project("1", URL, "CRM", "", "", "", "", int(time.time()))
 
 
 def result(**changes):

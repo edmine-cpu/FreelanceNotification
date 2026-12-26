@@ -23,7 +23,10 @@ from app.telegram import keyboards
 from app.telegram.bot import build_dispatcher
 from test_anthropic_client import response
 from test_dispatcher_flow import RecordingSession
-from test_public_notifier import project
+from functools import partial
+from test_public_notifier import project as sample_project
+
+project = partial(sample_project, ts=int(time.time()))
 
 
 class FailingSession(RecordingSession):

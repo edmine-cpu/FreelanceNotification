@@ -15,6 +15,7 @@ import logging
 import time
 
 from app import autopilot
+from app.projects.age import can_bid, expired
 from app.browser import REMOTE_MINUTES, BidSubmitError, order_from_bid, prepared_bid, remote_link
 from app.telegram import formatting, keyboards, views
 from app.telegram.bid_status import bid_placed
@@ -23,6 +24,7 @@ from app.telegram.handlers.common import PLACING, bid_sent_now, render
 log = logging.getLogger(__name__)
 
 QUEUE_KEY = "autopilot_queue"
+ARCHIVE_KEY = "autopilot_archive"
 # Why a bid waits; BidSubmitError reasons that put it in the queue.
 WHY_SESSION, WHY_SITE_LIMIT, WHY_LIMIT, WHY_FAILED = "session", "site_limit", "limit", "failed"
 WHY_BROWSER = "browser"
@@ -34,6 +36,13 @@ RETRY_MINUTES = 15
 RECHECK_MINUTES = 30
 # Owners whose check and queue are being handled right now.
 _RUNNING: set[int] = set()
+# A short-lived snapshot keeps button indices stable while new projects arrive.
+PICKERS: dict[int, tuple[str, float, list[dict], set[tuple[str, str]]]] = {}
+
+
+def picking(user_id: int) -> bool:
+    return user_id in PICKERS and PICKERS[user_id][1] > time.monotonic()
+
 _TASKS: set[asyncio.Task] = set()
 # Owner -> when the blocked sign-in was last checked (or first seen blocked).
 _RECHECKED: dict[int, float] = {}
@@ -59,10 +68,57 @@ def items(prefs: dict) -> list[dict]:
     return _items(prefs)
 
 
+def archived(prefs: dict) -> list[dict]:
+    return prefs.get(ARCHIVE_KEY) or []
+
+
+def identity(item: dict) -> tuple[str, str]:
+    return item["id"], item["v"]
+
+
+def _metadata(project) -> dict:
+    return {"published_ts": project.published_ts, "title": project.title, "url": project.url}
+
+
+async def archive_expired(store, source=None) -> None:
+    """Backfill legacy queue entries. Re-read after API calls to keep concurrent edits."""
+    updates = {}
+    now = time.time()
+    for item in items(await store.prefs()):
+        if item.get("published_ts") or item.get("lookup_after", 0) > now:
+            continue
+        project = await find_project(store, item, source)
+        updates[identity(item)] = (_metadata(project) if project and project.published_ts else
+                                   {"lookup_after": now + 1800})
+    prefs = await store.prefs()
+    active, old = [], []
+    for item in items(prefs):
+        item = {**item, **updates.get(identity(item), {})}
+        stamp = item.get("published_ts") or 0
+        # A draft already queued for over 72 hours cannot belong to a newer project.
+        if expired(stamp) or (not stamp and expired(item.get("at") or 0)):
+            old.append(item)
+        else:
+            active.append(item)
+    if old or updates:
+        await store.update_prefs(**{QUEUE_KEY: active or None, ARCHIVE_KEY: old + archived(prefs) or None})
+
+
+async def choose(store, selected: set[tuple[str, str]] | None) -> bool:
+    """Only explicitly selected versions may retry after a check. None releases the whole queue."""
+    queue = items(await store.prefs())
+    if selected is not None and (not selected or not selected <= {identity(i) for i in queue}):
+        return False
+    await store.update_prefs(**{QUEUE_KEY: [
+        {**i, "manual_only": selected is not None and identity(i) not in selected} for i in queue
+    ]})
+    return True
+
+
 def due(prefs: dict, now: float | None = None) -> bool:
     """Something in the queue may be tried now: not every entry waits out a retry pause."""
     now = time.time() if now is None else now
-    return any(not item.get("hold") and _number(item.get("next")) <= now for item in _items(prefs))
+    return any(not item.get("manual_only") and not item.get("hold") and _number(item.get("next")) <= now for item in _items(prefs))
 
 
 def _number(value) -> float:
@@ -105,12 +161,14 @@ def exhausted(item: dict) -> bool:
 
 
 async def enqueue(store, project_id: str, version: str, message_id: int | None,
-                  exc: BidSubmitError | None = None, *, manual: bool = False) -> dict:
+                  exc: BidSubmitError | None = None, *, manual: bool = False, project=None) -> dict:
     """Remember a complete bid that did not go out; the newest version wins.
     exc: why (the Cloudflare check when None); a failed browser run counts as
     the first try. manual: the owner pressed the button. Returns the entry."""
     now = time.time()
     item = {"id": project_id, "v": version, "msg": message_id, "at": int(now), "src": "manual" if manual else "auto"}
+    if project is not None:
+        item.update(_metadata(project))
     item = _mark(item, exc or BidSubmitError(WHY_SESSION, "Нужна проверка Cloudflare или вход в Freelancehunt."), now)
     queue = [entry for entry in _items(await store.prefs()) if entry["id"] != project_id]
     queue.append(item)
@@ -157,12 +215,13 @@ def start(coro) -> None:
     task.add_done_callback(_TASKS.discard)
 
 
-async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None) -> None:
+async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None, selected=None) -> None:
     """Open the remote browser and send its link; close it on its own after
     REMOTE_MINUTES and check the sign-in then, in case "Done" was not pressed."""
+    await archive_expired(store, source)
     # What was sent before this visit leaves the queue first and is not counted as sent in it.
     await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings, ai_store=ai_store, source=source)
-    bids = await _prepared(user_id, store, ai_store, source)
+    bids = await _prepared(user_id, store, ai_store, source, selected)
     password = await bidder.open_remote(bids)
     queued = len(bids)
     message = await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
@@ -172,17 +231,19 @@ async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai
                          bidder=bidder, ai_store=ai_store, source=source))
 
 
-async def _prepared(user_id: int, store, ai_store, source) -> list[dict]:
+async def _prepared(user_id: int, store, ai_store, source, selected=None) -> list[dict]:
     """The queued bids for the remote browser: the owner finds them in the form.
     Held ones come last, some of their projects take no bids any more."""
     bids = []
     for item in sorted(_items(await store.prefs()), key=lambda item: bool(item.get("hold"))):
+        if item.get("manual_only") or (selected is not None and identity(item) not in selected):
+            continue
         project = await find_project(store, item, source)
         result = ai_store.bid(user_id, item["id"], item["v"])
         if project is None or result is None:
             continue
         try:
-            bids.append(prepared_bid(project.id, project.title, order_from_bid(project.url, result)))
+            bids.append(prepared_bid(project.id, project.title, order_from_bid(project.url, result, published_ts=project.published_ts)))
         except BidSubmitError as exc:
             log.warning("queued bid on project %s is not ready for the form: %s", project.id, exc)
     return bids
@@ -218,7 +279,7 @@ async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -
 
 
 async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None,
-                 timed_out: bool = False) -> None:
+                 timed_out: bool = False, selected=None) -> None:
     """After the check: close the remote browser, see that Freelancehunt opens,
     lift the block and send the queue."""
     if user_id in _RUNNING:
@@ -250,7 +311,7 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         _RECHECKED.pop(user_id, None)
         text, markup, _ = await _drain(bot, chat_id, user_id=user_id, store=store, settings=settings,
                                        bidder=bidder, ai_store=ai_store, source=source, timed_out=timed_out,
-                                       force=True)
+                                       force=True, selected=selected)
         await _say(bot, chat_id, text, markup)
     except Exception:
         log.exception("resuming the autopilot failed")
@@ -261,7 +322,7 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
 
 
 async def send_queue(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None,
-                     force: bool = False, quiet: bool = False) -> None:
+                     force: bool = False, quiet: bool = False, selected=None) -> None:
     """Send the queue without a sign-in check: after a cap, not a block.
     force: the owner pressed "send now", retry pauses do not apply.
     quiet: a pass on its own; it reports only a sent, dropped or newly blocked bid."""
@@ -271,7 +332,7 @@ async def send_queue(bot, chat_id, *, user_id: int, store, settings, bidder, ai_
     try:
         text, markup, news = await _drain(bot, chat_id, user_id=user_id, store=store, settings=settings,
                                           bidder=bidder, ai_store=ai_store, source=source, timed_out=False,
-                                          resumed=False, force=force)
+                                          resumed=False, force=force, selected=selected)
         if news or not quiet:
             await _say(bot, chat_id, text, markup)
     except Exception:
@@ -305,10 +366,11 @@ async def recheck(bot, chat_id, *, user_id: int, store, settings, bidder, ai_sto
 
 
 async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source,
-                 timed_out: bool, resumed: bool = True, force: bool = False) -> tuple[str, object, bool]:
+                 timed_out: bool, resumed: bool = True, force: bool = False, selected=None) -> tuple[str, object, bool]:
     """Try the queued bids one by one: the report, its buttons, and whether it
     has news for an owner who did not ask: a bid went out or was held, or the
     sign-in newly failed. Unsent bids stay in the queue."""
+    await archive_expired(store, source)
     queue = _items(await store.prefs())
     pilot = await autopilot.load(store, settings, bidder)
     tz = getattr(settings, "ai_cost_timezone", None)
@@ -317,7 +379,7 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
     failed = []
     now = time.time()
     for item in queue:
-        if stopped:
+        if stopped or item.get("manual_only") or (selected is not None and identity(item) not in selected):
             # The rest waits: for the next check, or for the cap to lift.
             keep.append(item)
             continue
@@ -332,6 +394,9 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         if project is None or result is None:
             keep.append(_held(item, "Проект на бирже не найден." if project is None else "Текст отклика не найден."))
             continue
+        if not can_bid(project.published_ts):
+            keep.append(_held(item, "Не удалось подтвердить возраст проекта."))
+            continue
         key = (user_id, project.id)
         if key in PLACING:
             # Being sent by the autopilot or a button right now: the next pass sees how it went.
@@ -343,7 +408,7 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         PLACING.add(key)
         try:
             leave_to_owner(pilot)
-            await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
+            await bidder.submit(order_from_bid(project.url, result, published_ts=project.published_ts), daily_limit=pilot.daily_limit)
         except BidSubmitError as exc:
             marked = _mark(item, exc, now) if exc.reason in REASONS else None
             if exc.reason in {WHY_LIMIT, WHY_SITE_LIMIT, WHY_SESSION, WHY_BROWSER}:
@@ -373,6 +438,8 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
         await render(bot, chat_id, item.get("msg"), views.sent_view(project, result, tz, auto=True), fallback=False)
     keep = _merge(queue, keep, _items(await store.prefs()))
     await store.update_prefs(**{QUEUE_KEY: keep or None})
+    await archive_expired(store, source)
+    keep = items(await store.prefs())
     news = bool(sent or failed)
     if keep and (await store.prefs()).get("autopilot_blocked"):
         return (formatting.resume_failed(stopped, left=len(keep)) + f"\nИз очереди успел отправить: {sent}.",

@@ -400,7 +400,9 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
             continue
         link = f'<a href="{html.escape(project.url, quote=True)}">{html.escape(_clip(project.title, 60))}</a>'
         detail = ["⚠️ не отправился" if item.get("hold") else QUEUE_WHY.get(item.get("why"), "⏳ ждёт отправки")]
-        if item.get("why") == "failed":
+        if item.get("manual_only"):
+            detail = ["☑️ только по выбору"]
+        elif item.get("why") == "failed":
             err = (item.get("err") or "").strip()
             if err:
                 detail[0] += f": {html.escape(_clip(err, 100))}"
@@ -412,7 +414,7 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
         lines += [f"{number}. {link}", "    " + " · ".join(detail)]
     if len(entries) > QUEUE_SHOWN:
         lines.append(f"… и ещё {len(entries) - QUEUE_SHOWN}")
-    lines += ["", "Сам неотправленные отклики не убираю. «✖️ N» убирает из очереди, черновик остаётся в его сообщении."]
+    lines += ["", "Через 72 часа с публикации проект переходит в архив. «✖️ N» убирает из очереди, черновик остаётся в его сообщении."]
     return "\n".join(lines)
 
 

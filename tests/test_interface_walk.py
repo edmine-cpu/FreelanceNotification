@@ -4,6 +4,7 @@ message against what Telegram accepts: markup, lengths, button data."""
 import json
 import re
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -25,7 +26,10 @@ from app.storage.users import UserRegistry
 from app.telegram.bot import COMMANDS, OWNER_COMMANDS, build_dispatcher
 from test_anthropic_client import response
 from test_dispatcher_flow import RecordingSession
-from test_public_notifier import project
+from functools import partial
+from test_public_notifier import project as sample_project
+
+project = partial(sample_project, ts=int(time.time()))
 
 _TAG = re.compile(r'<(/?)(b|i|code|pre|blockquote|a)(?: expandable| href="[^"<>]*")?>')
 _ENTITY = re.compile(r"&(?!(?:amp|lt|gt|quot|#x27|#39);)")

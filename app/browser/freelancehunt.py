@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 from app.ai.pricing import _STEPS, round_up
 from app.browser.prefill import write_extension
+from app.projects.age import MAX_AGE, can_bid
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +124,7 @@ class BidOrder:
     days: int
     # Units of each currency per 1 USD, the same snapshot the price was built from.
     fx: dict[str, str] = field(default_factory=dict)
+    published_ts: int | None = None
 
 
 def bid_gap(result: dict) -> str:
@@ -159,8 +161,10 @@ def order_problem(order: BidOrder) -> str:
     return ""
 
 
-def order_from_bid(url: str, result: dict) -> BidOrder:
+def order_from_bid(url: str, result: dict, *, published_ts: int | None = None) -> BidOrder:
     """Only a complete bid becomes an order: every sender goes through here."""
+    if published_ts is not None and not can_bid(published_ts):
+        raise BidSubmitError("expired", "Проект старше 72 часов или дата публикации неизвестна.")
     gap = bid_gap(result)
     if gap:
         raise BidSubmitError("gap", gap)
@@ -169,14 +173,14 @@ def order_from_bid(url: str, result: dict) -> BidOrder:
     if budget:
         return BidOrder(url=url, comment=result["rendered"].strip(), amount=Decimal(str(budget["amount"])),
                         currency=str(budget["currency"]).upper(), days=int(budget["days"]),
-                        fx=dict(quote.get("fx_snapshot") or {}))
+                        published_ts=published_ts, fx=dict(quote.get("fx_snapshot") or {}))
     return BidOrder(
         url=url,
         comment=result["rendered"].strip(),
         amount=Decimal(str(quote["amount"])),
         currency=str(quote["currency"]).upper(),
         days=int(str(quote["deadline"]).split("-")[-1]),
-        fx=dict(quote.get("fx_snapshot") or {}),
+        published_ts=published_ts, fx=dict(quote.get("fx_snapshot") or {}),
     )
 
 
@@ -199,7 +203,8 @@ def prepared_bid(project_id: str, title: str, order: BidOrder) -> dict:
         with contextlib.suppress(BidSubmitError):
             amounts[currency] = _plain(form_amount(order, currency))
     return {"id": project_id, "url": order.url, "title": title, "comment": order.comment,
-            "days": order.days, "amounts": amounts}
+            "days": order.days, "amounts": amounts,
+            "expires": order.published_ts + MAX_AGE if order.published_ts else None}
 
 
 def remote_link(base_url: str, password: str) -> str:
@@ -595,6 +600,8 @@ class BrowserBidder:
             await page.screenshot(path=str(dry_run_screenshot))
             log.info("dry run: bid form filled for %s (%s %s, %s days)", order.url, _plain(amount), currency, order.days)
             return
+        if order.published_ts is not None and not can_bid(order.published_ts):
+            raise BidSubmitError("expired", "Проекту больше 72 часов.")
         await form.locator("button[type=submit]").click()
         with contextlib.suppress(Exception):
             await page.wait_for_load_state("networkidle", timeout=30_000)

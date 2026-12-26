@@ -1,4 +1,5 @@
 """Bidding on everything with one button, and the last check before a bid is sent."""
+import time
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ TEXT = "Здравствуйте. Сделаю бота за неделю.\n\nЦ
 
 
 def project(number: int) -> Project:
-    return Project(str(number), URL.format(number), f"Проект <{number}>", "", "", "", "", number)
+    return Project(str(number), URL.format(number), f"Проект <{number}>", "", "", "", "", int(time.time()) - 100 + number)
 
 
 def bid(rendered=TEXT, **quote):

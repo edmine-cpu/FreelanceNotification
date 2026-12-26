@@ -408,20 +408,36 @@ def autopilot_blocked_keyboard(*, remote: bool = False) -> InlineKeyboardMarkup:
     )
 
 
-def queue_keyboard(project_ids: list[str], *, owner_sends: bool = False) -> InlineKeyboardMarkup:
+def queue_keyboard(project_ids: list[str], *, owner_sends: bool = False, archived: int = 0) -> InlineKeyboardMarkup:
     """The queue screen: send now, remove one bid (by its number), clear.
     owner_sends: the owner sends from the browser, the bot does not."""
     refresh = _button("🔄 Обновить", CALLBACK_QUEUE)
+    archive = [_button(f"🗄 Архив · {archived}", f"{CALLBACK_QUEUE}:archive:0")]
     if not project_ids:
-        return _markup([refresh], [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()])
+        return _markup([refresh], archive, [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()])
     remove = [_button(f"✖️ {number}", f"{CALLBACK_QUEUE}:del:{pid}") for number, pid in enumerate(project_ids, 1)]
     return _markup(
         [_button("📱 Открыть браузер", "ap:remote") if owner_sends
          else _button("📤 Отправить сейчас", f"{CALLBACK_QUEUE}:go"), refresh],
+        [_button("☑️ Выбрать несколько", f"{CALLBACK_QUEUE}:pick"), *archive],
         *(remove[i:i + 5] for i in range(0, len(remove), 5)),
         [_button("🗑 Очистить очередь", f"{CALLBACK_QUEUE}:clear")],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()],
     )
+
+
+def queue_list_keyboard(page: int, pages: int, *, token: str = "", choices=(), count: int = 0):
+    rows = []
+    for index, title, checked in choices:
+        mark = "✅" if checked else "⬜"
+        rows.append([_button(f"{mark} {title[:48]}", f"ap:queue:toggle:{token}:{index}")])
+    prefix = f"ap:queue:page:{token}" if token else "ap:queue:archive"
+    rows.append([_button(label, f"{prefix}:{target}") for label, target in
+                 [("← Назад", page - 1), ("Далее →", page + 1)] if 0 <= target < pages])
+    if count:
+        rows.append([_button(f"📤 Отправить выбранные · {count}", f"ap:queue:send:{token}")])
+    rows.append([_button("⬅️ К очереди", CALLBACK_QUEUE)])
+    return _markup(*rows)
 
 
 def queue_clear_keyboard() -> InlineKeyboardMarkup:

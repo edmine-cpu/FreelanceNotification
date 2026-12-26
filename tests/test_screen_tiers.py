@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from app.ai.screener import ScreenResult, _parse_verdict
@@ -6,7 +7,7 @@ from app.telegram import formatting
 
 
 def project():
-    return Project("1", "https://freelancehunt.com/project/x/1.html", "CRM", "", "", "", "", 0)
+    return Project("1", "https://freelancehunt.com/project/x/1.html", "CRM", "", "", "", "", int(time.time()))
 
 
 class ScreenTierTests(unittest.TestCase):

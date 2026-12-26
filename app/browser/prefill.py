@@ -116,6 +116,10 @@ _FILL = r"""(() => {
   let missing = 0, leaving = false, fresh = true;
   const tick = () => {
     if (leaving) return;
+    if (bid.expires && Date.now() > bid.expires * 1000) {
+      status.textContent = "Проекту больше 72 часов. Перейди к следующему.";
+      return;
+    }
     const form = document.querySelector(FORM);
     if (!form) {
       missing += 1;

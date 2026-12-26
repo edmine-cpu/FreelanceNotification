@@ -19,6 +19,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from app import autopilot
+from app.projects.age import can_bid
 from app.ai import BidGenerator, BidGenerationError
 from app.ai.policy import ai_allowed
 from app.ai.store import AIStore
@@ -155,12 +156,13 @@ async def _submit(bot, bidder, store: StateStore, settings: Settings, ai_store: 
     The check, a cap or a browser failure puts it in the queue, tried again on its own."""
     pilot = await autopilot.load(store, settings, bidder)
     try:
+        order = order_from_bid(project.url, result, published_ts=project.published_ts)
         bid_queue.leave_to_owner(pilot)
-        await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit, manual=True)
+        await bidder.submit(order, daily_limit=pilot.daily_limit, manual=True)
     except BidSubmitError as exc:
         if exc.reason in bid_queue.REASONS:
             item = await bid_queue.enqueue(store, project.id, str(result.get("version", "")), target, exc,
-                                           manual=True)
+                                           manual=True, project=project)
             if exc.reason == "session":
                 await store.update_prefs(autopilot_blocked="session")
             await render(bot, user_id, target, views.draft_view(
@@ -571,7 +573,7 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                          (formatting.format_bulk_progress(number, len(projects), sent, project.title), progress),
                          fallback=False)
             key = (user_id, project.id)
-            if key in PLACING or await bid_placed(ai_store, source, user_id, project):
+            if not can_bid(project.published_ts) or key in PLACING or await bid_placed(ai_store, source, user_id, project):
                 skipped += 1
                 continue
             PLACING.add(key)
@@ -593,12 +595,12 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                 pilot = await autopilot.load(store, settings, bidder)
                 try:
                     bid_queue.leave_to_owner(pilot)
-                    await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit,
+                    await bidder.submit(order_from_bid(project.url, result, published_ts=project.published_ts), daily_limit=pilot.daily_limit,
                                         manual=True)
                 except BidSubmitError as exc:
                     if exc.reason in bid_queue.REASONS:
                         item = await bid_queue.enqueue(store, project.id, str(result.get("version", "")), None,
-                                                       exc, manual=True)
+                                                       exc, manual=True, project=project)
                         queued.append((project, formatting.QUEUE_WHY[item["why"]]))
                         if exc.reason == "session":
                             await store.update_prefs(autopilot_blocked="session")
@@ -685,7 +687,7 @@ async def _todo_projects(user_id, settings, store, ai_store, source, screener) -
     allowed = {category.skill_id for category in settings.categories}
     passed = await store.passed_ids()
     candidates = [p for p in await store.recent_projects()
-                  if p.skill_id in allowed and p.id in passed and not p.bids_full][:TODO_LIMIT]
+                  if p.skill_id in allowed and p.id in passed and not p.bids_full and can_bid(p.published_ts)][:TODO_LIMIT]
     # The screen result is cached per project and prompt, so only new ones cost a request.
     slots = asyncio.Semaphore(5)
 

@@ -1,5 +1,7 @@
 """The owner's autopilot screen: mode, daily limit, categories, budget, pause."""
 
+import html
+import secrets
 import time
 
 from aiogram import F, Router
@@ -159,6 +161,7 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
 async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, user_id: int,
                        source=None) -> views.View:
     """Every bid waiting in the queue, why, and when it is tried next."""
+    await bid_queue.archive_expired(store, source)
     prefs = await store.prefs()
     pilot = await autopilot.load(store, settings, bidder)
     now = time.time()
@@ -184,7 +187,51 @@ async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, 
     text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES,
                                    owner_sends=pilot.owner_sends)
     return text, keyboards.queue_keyboard([item["id"] for item, _ in entries[:formatting.QUEUE_SHOWN]],
-                                          owner_sends=pilot.owner_sends)
+                                          owner_sends=pilot.owner_sends, archived=len(bid_queue.archived(prefs)))
+
+
+async def _queue_list(callback, args, store, ai_store, source):
+    user = callback.from_user.id
+    action, *rest = args
+    if action in ("archive", "pick"):
+        await bid_queue.archive_expired(store, source)
+        prefs = await store.prefs()
+    if action == "archive":
+        entries = bid_queue.archived(prefs)
+        page = _int(rest[0]) if rest else 0
+        pages = max(1, (len(entries) + 7) // 8)
+        page = min(page, pages - 1)
+        lines = [f"🗄 <b>Архив · {len(entries)}</b>  {page+1}/{pages}", "Проекты старше 72 часов. Отклики сохранены.", ""]
+        for item in entries[page*8:page*8+8]:
+            title = html.escape((item.get("title") or "Проект " + item["id"])[:90])
+            url = html.escape(item.get("url") or "")
+            lines.append(f'• <a href="{url}">{title}</a>' if url else f"• {title}")
+        await edit(callback, "\n".join(lines), keyboards.queue_list_keyboard(page, pages))
+        await callback.answer()
+        return
+    if action == "pick":
+        entries = [i for i in bid_queue.items(prefs) if not (ai_store and ai_store.bid_sent(user, i["id"]))]
+        bid_queue.PICKERS[user] = (secrets.token_hex(4), time.monotonic() + 600, entries, set())
+    elif not bid_queue.picking(user) or len(rest) != 2 or rest[0] != bid_queue.PICKERS[user][0]:
+        await callback.answer("Открой выбор заново.", show_alert=True)
+        return
+    token, _, entries, selected = bid_queue.PICKERS[user]
+    page = 0 if action == "pick" else _int(rest[1])
+    if action == "toggle":
+        if not rest[1].isdigit() or page >= len(entries):
+            await callback.answer("Список изменился.", show_alert=True)
+            return
+        selected.symmetric_difference_update({bid_queue.identity(entries[page])})
+        page //= 8
+    pages = max(1, (len(entries) + 7) // 8)
+    page = min(page, pages - 1)
+    choices = [(n, item.get("title") or "Проект " + item["id"], bid_queue.identity(item) in selected)
+               for n, item in enumerate(entries[page*8:page*8+8], page*8)]
+    text = (f"☑️ <b>Выбрано {len(selected)} из {len(entries)}</b> · {page+1}/{pages}\n"
+            "Отметь проекты. После отправки остальные останутся в очереди до ручного выбора. "
+            "На выбор есть 10 минут.")
+    await edit(callback, text, keyboards.queue_list_keyboard(page, pages, token=token, choices=choices, count=len(selected)))
+    await callback.answer()
 
 
 async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Settings, store: StateStore,
@@ -194,6 +241,19 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
     user_id = callback.from_user.id
     action = args[0] if args else ""
     toast = ""
+    if action in {"pick", "page", "toggle", "archive"}:
+        if action != "archive" and bid_queue.busy(user_id):
+            await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
+            return
+        await _queue_list(callback, args, store, ai_store, source)
+        return
+    selected = None
+    if action == "send":
+        if not bid_queue.picking(user_id) or args[1:] != [bid_queue.PICKERS[user_id][0]]:
+            await callback.answer("Открой выбор заново.", show_alert=True)
+            return
+        selected = set(bid_queue.PICKERS[user_id][3])
+    bid_queue.PICKERS.pop(user_id, None)
     if action == "del" and len(args) > 1:
         toast = "Убрал из очереди" if await bid_queue.remove(store, args[1]) else "Его уже нет в очереди"
     elif action == "clear":
@@ -203,20 +263,24 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
             return
         await bid_queue.clear(store)
         toast = "Очередь очищена"
-    elif action == "go":
+    elif action in ("go", "send"):
         if bidder is None or ai_store is None:
             await callback.answer(_NO_BROWSER, show_alert=True)
             return
         if bid_queue.busy(user_id):
             await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
             return
+        await bid_queue.archive_expired(store, source)
+        if not await bid_queue.choose(store, selected):
+            await callback.answer("Очередь изменилась. Выбери отклики заново.", show_alert=True)
+            return
         if (await autopilot.load(store, settings, bidder)).owner_sends:
             # The button of an older message: the owner sends from the browser.
             await _check_flow(callback, "remote", "", settings=settings, store=store, bidder=bidder,
-                              ai_store=ai_store, source=source)
+                              ai_store=ai_store, source=source, selected=selected)
             return
         chat_id = callback.message.chat.id if callback.message else user_id
-        deps = dict(user_id=user_id, store=store, settings=settings, bidder=bidder, ai_store=ai_store, source=source)
+        deps = dict(user_id=user_id, store=store, settings=settings, bidder=bidder, ai_store=ai_store, source=source, selected=selected)
         if (await store.prefs()).get("autopilot_blocked"):
             # The check first: the queue follows it once Freelancehunt opens.
             bid_queue.start(bid_queue.resume(callback.bot, chat_id, **deps))

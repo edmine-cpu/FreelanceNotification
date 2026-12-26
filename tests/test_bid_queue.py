@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from decimal import Decimal
@@ -21,7 +22,7 @@ URL = "https://freelancehunt.com/project/x/{}.html"
 
 
 def project(pid):
-    return Project(pid, URL.format(pid), f"CRM {pid}", "", "", "", "", 0, skill_id=180)
+    return Project(pid, URL.format(pid), f"CRM {pid}", "", "", "", "", int(time.time()), skill_id=180)
 
 
 def bid(pid):
@@ -305,7 +306,8 @@ class QueueScreenTests(unittest.TestCase):
         self.assertIn("· кнопкой", text)
         self.assertIn("Проект 3: на бирже его не нашёл. Отклик остаётся", text)
         buttons = [b.callback_data for row in keyboards.queue_keyboard(["1", "2"]).inline_keyboard for b in row]
-        self.assertEqual(buttons[:4], ["ap:queue:go", "ap:queue", "ap:queue:del:1", "ap:queue:del:2"])
+        self.assertEqual(buttons[:6], ["ap:queue:go", "ap:queue", "ap:queue:pick", "ap:queue:archive:0",
+                                       "ap:queue:del:1", "ap:queue:del:2"])
         main = keyboards.main_keyboard(owner=True, active=True, queued=2)
         self.assertIn("⏳ Очередь · 2", [b.text for row in main.inline_keyboard for b in row])
 
@@ -477,3 +479,49 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArchiveAndSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_boundary_and_late_draft(self):
+        now = 2_000_000_000
+        queue = [{"id": str(i), "v": "v", "at": now, "published_ts": now - age, "hold": True}
+                 for i, age in enumerate((72 * 3600, 72 * 3600 + 1))]
+        store = Store({"autopilot_queue": queue})
+        with patch("time.time", return_value=now):
+            await bid_queue.archive_expired(store)
+            await bid_queue.archive_expired(store)
+        self.assertEqual(bid_queue.items(store.data), queue[:1])
+        self.assertEqual(bid_queue.archived(store.data), queue[1:])
+        await bid_queue.clear(store)
+        self.assertEqual(bid_queue.archived(store.data), queue[1:])
+        with self.assertRaises(BidSubmitError):
+            order_from_bid(URL.format(1), bid("1"), published_ts=0)
+
+    async def test_only_selected_versions_even_on_forced_retry(self):
+        queue = [RetryTests.item(str(i)) for i in range(3)]
+        store = Store({"autopilot_queue": queue})
+        self.assertFalse(await bid_queue.choose(store, {("1", "different")}))
+        self.assertTrue(await bid_queue.choose(store, {("0", "v0"), ("2", "v2")}))
+        submit = AsyncMock()
+        left = await RetryTests().drain(bid_queue.items(store.data), submit, force=True)
+        self.assertEqual([call.args[0].url for call in submit.await_args_list], [URL.format(0), URL.format(2)])
+        self.assertEqual([item["id"] for item in left], ["1"])
+        self.assertFalse(bid_queue.due({"autopilot_queue": left}))
+
+    async def test_picker_across_pages_and_stale_buttons(self):
+        from app.telegram.handlers import autopilot as handler
+        store = Store({"autopilot_queue": [RetryTests.item(str(i)) for i in range(10)]})
+        callback = Mock(from_user=SimpleNamespace(id=AI_OWNER_ID), answer=AsyncMock())
+        self.addCleanup(bid_queue.PICKERS.pop, AI_OWNER_ID, None)
+        with patch.object(handler, "edit", new_callable=AsyncMock) as edit:
+            async def click(*args):
+                await handler._queue_list(callback, args, store, None, None)
+            await click("pick")
+            token = bid_queue.PICKERS[AI_OWNER_ID][0]
+            await click("toggle", token, "0")
+            await click("page", token, "1")
+            await click("toggle", token, "9")
+            keys = edit.await_args.args[2].inline_keyboard
+            self.assertIn(f"ap:queue:send:{token}", [b.callback_data for row in keys for b in row])
+            await click("toggle", "stale", "2")
+            self.assertEqual(bid_queue.PICKERS[AI_OWNER_ID][3], {("0", "v0"), ("9", "v9")})

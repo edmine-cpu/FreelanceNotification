@@ -10,6 +10,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from app.ai import BidGenerationError, BidGenerator, OrderScreener
 from app.ai.policy import ai_allowed
 from app import autopilot
+from app.projects.age import can_bid
 from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid
 from app.config import Settings, build_category, parse_skill_ids
 from app.projects import Project
@@ -270,7 +271,8 @@ class NotifierLoop:
         action, pilot, generator = autopilot.ACT_NONE, None, None
         if self._ai_allowed and tier in ("core", "maybe"):
             pilot = await self._autopilot()
-            action = pilot.decide(project, tier, rates=getattr(self._settings, "fallback_rates", None))
+            if can_bid(project.published_ts):
+                action = pilot.decide(project, tier, rates=getattr(self._settings, "fallback_rates", None))
             if action:
                 generator = self._bid_generator
                 if generator is None and self._bid_generator_factory is not None:
@@ -332,7 +334,7 @@ class NotifierLoop:
                 PLACING.add(key)
                 try:
                     bid_queue.leave_to_owner(pilot)
-                    await self._bidder.submit(order_from_bid(project.url, result),
+                    await self._bidder.submit(order_from_bid(project.url, result, published_ts=project.published_ts),
                                               daily_limit=pilot.daily_limit if pilot else None)
                 except BidSubmitError as exc:
                     if exc.reason == "session":
@@ -342,7 +344,7 @@ class NotifierLoop:
                         # A cap or a browser failure: the bid waits and is tried again on its own.
                         # In the "browser" mode it waits for the owner.
                         item = await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")),
-                                                       message_id, exc)
+                                                       message_id, exc, project=project)
                         note = formatting.queued_note(item, bid_queue.RETRY_MINUTES)
                         if exc.reason == "site_limit":
                             await self._site_limit_reached(exc)
@@ -386,7 +388,7 @@ class NotifierLoop:
         queue and goes out after it. Returns the note for the project's message."""
         if bid_gap(result):
             return "Не отправил: нужен вход в Freelancehunt."
-        item = await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")), message_id)
+        item = await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")), message_id, project=project)
         return formatting.queued_note(item, bid_queue.RETRY_MINUTES)
 
     async def _stop_autopilot(self, cause: str) -> None:
@@ -420,7 +422,8 @@ class NotifierLoop:
         bidder = self._bidder
         if bidder is None or self._user_id is None or bid_queue.busy(self._user_id):
             return
-        if bidder.remote_password() is not None:
+        await bid_queue.archive_expired(self._store, self._source)
+        if bid_queue.picking(self._user_id) or bidder.remote_password() is not None:
             return
         prefs = await self._store.prefs()
         blocked = bool(prefs.get("autopilot_blocked"))
