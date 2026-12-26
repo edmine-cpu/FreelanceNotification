@@ -9,6 +9,8 @@ services:
     shm_size: "512m"
     env_file: .env
     environment:
+      # Direct until the owner opts back into Planet VPN with FH_BROWSER_VPN=fr.
+      FH_BROWSER_VPN: ${FH_BROWSER_VPN:-off}
       STATE_FILE: /data/state.json
       QUOTE_FILE: /data/quotes.json
       # The remote screen for the Cloudflare check, behind nginx with HTTPS.

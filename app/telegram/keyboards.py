@@ -489,7 +489,8 @@ def _choice(text: str, data: str, selected: bool) -> InlineKeyboardButton:
     return _button(("✅ " if selected else "") + text, data)
 
 
-def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None, watch_url: str = "") -> InlineKeyboardMarkup:
+def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None, watch_url: str = "",
+                       needs_login: bool = False) -> InlineKeyboardMarkup:
     mode = pilot.effective_mode
     rows = [
         _watch_row(watch_url) if pilot.can_submit else [],
@@ -502,7 +503,7 @@ def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None, 
         [_button("🤔 Под вопросом", "ap:maybe"), _button("💰 Бюджет", "ap:budget")],
         [_queue_button(pilot.queued)] if pilot.can_submit else [],
     ]
-    if pilot.blocked and mode == autopilot.MODE_AUTO:
+    if (pilot.blocked or needs_login) and mode == autopilot.MODE_AUTO:
         rows.append([_button("📱 Открыть браузер", "ap:remote"),
                      _button("▶️ Я прошёл, продолжай", "ap:unblock")])
     if mode == autopilot.MODE_BROWSER:

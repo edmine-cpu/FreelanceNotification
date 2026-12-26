@@ -113,7 +113,7 @@ async def run(settings: Settings) -> None:
         dispatcher.start_polling(bot, handle_signals=False),
         name="updates-polling",
     )
-    if bidder is not None and os.getenv("FH_BROWSER_VPN") == "fr":
+    if bidder is not None and (os.getenv("FH_BROWSER_VPN") == "fr" or bidder.reset_requested()):
         async def prepare():
             try:
                 await bidder.prepare_browser()
@@ -121,7 +121,7 @@ async def run(settings: Settings) -> None:
                 pass  # The owner already received the connection choices.
             except Exception:
                 log.warning("could not warm up the browser")
-        warmup = asyncio.create_task(prepare(), name="browser-vpn")
+        warmup = asyncio.create_task(prepare(), name="browser-startup")
     notifier_task = asyncio.create_task(notifier.run(stop_event), name="notifier")
     # Best-effort: a failing outcome check never stops the bot.
     tracker_task = asyncio.create_task(

@@ -20,6 +20,7 @@ import string
 import tempfile
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -58,7 +59,7 @@ _REFUSAL_RE = re.compile(
     r"|(?:нарушает|порушує)\s+(?:правил|закон)|неэтичн\w*|неетичн\w*|незаконн\w*"
     r"|as an ai|i (?:can(?:no|')t|won't|will not)\s+(?:help|assist|write|do)|i'm sorry, but)"
 )
-_CHALLENGE_TITLES = ("один момент", "just a moment", "attention required")
+_CHALLENGE_TITLES = ("один момент", "just a moment", "attention required", "одну мить", "зачекайте")
 # Key suffix in the daily counter file for bids sent with a button.
 _MANUAL = ":manual"
 # A page only a signed-in account opens: the check after the remote screen.
@@ -230,6 +231,7 @@ class _Session:
     resources: contextlib.AsyncExitStack
     direct: bool = False
     connected: bool = False
+    verified_url: str = ""
 
 
 async def _spawn(*args: str, env: dict | None = None) -> asyncio.subprocess.Process:
@@ -256,9 +258,22 @@ def _plain(value: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def _on_site(url: str) -> bool:
+    target = urlsplit(url)
+    return target.scheme == "https" and target.hostname in {"freelancehunt.com", "www.freelancehunt.com"}
+
+
+async def _challenge(page) -> bool:
+    title = (await page.title()).lower()
+    return any(t in title for t in _CHALLENGE_TITLES) or bool(
+        await page.locator("#challenge-form, #challenge-running, #challenge-stage").count())
+
+
 class BrowserBidder:
     def __init__(self, profile_dir: Path, *, daily_limit: int = 20, display: str = ":99", vpn_notice=None) -> None:
         self._profile = Path(profile_dir)
+        self._reset = self._profile.with_name(self._profile.name + ".clear-once")
+        self._login = self._profile.with_name(self._profile.name + ".login-required")
         self._daily_limit = daily_limit
         self._display = display
         self._vpn_notice = vpn_notice
@@ -283,8 +298,30 @@ class BrowserBidder:
         network = default / "Network" / "Cookies"
         return network if network.exists() else default / "Cookies"
 
+    def reset_requested(self) -> bool:
+        return self._reset.is_file()
+
+    def needs_login(self) -> bool:
+        return self.reset_requested() or self._login.is_file()
+
     def signed_in(self) -> bool:
-        return self._cookies_path().exists()
+        return not self.needs_login() and self._cookies_path().exists()
+
+    async def _reset_once(self, page) -> None:
+        """Consume the administrator's one-time request only after Chrome confirms cleanup."""
+        if not self.reset_requested():
+            return
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            await page.context.clear_cookies()
+            await cdp.send("Network.clearBrowserCache")
+            await cdp.send("Storage.clearDataForOrigin", {
+                "origin": "https://freelancehunt.com", "storageTypes": "cache_storage,service_workers"})
+            if await page.context.cookies("https://freelancehunt.com/"):
+                raise RuntimeError("site cookies still present")
+            self._reset.replace(self._login)
+        finally:
+            await cdp.detach()
 
     @property
     def daily_limit(self) -> int:
@@ -367,18 +404,32 @@ class BrowserBidder:
                               day + _MANUAL: self._sent.get(day + _MANUAL, 0) + int(manual)}
                 self._save_sent()
 
-    async def check_session(self) -> str:
-        """Open a signed-in page; empty when it opens without a check or a
-        sign-in, otherwise what stood in the way."""
+    async def check_session(self, *, background: bool = False) -> str:
+        """Inspect the visible tab without reloading it or starting a new browser."""
+        from playwright.async_api import Error as PlaywrightError
+
         async with self._lock:
             if self.remote_busy():
                 return "браузер для проверки ещё открыт."
-            if not self.signed_in():
-                return "Браузер ещё не вошёл в Freelancehunt."
+            session = self._session
+            if (session is None or session.page.is_closed() or session.display.returncode is not None
+                    or self.reset_requested() or self.vpn_token or (background and self.needs_login())):
+                return "Открой браузер и войди в Freelancehunt."
+            page = session.page
             try:
-                await self._browse(lambda page: self._open(page, CHECK_URL, want_form=False), CHECK_URL)
+                await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                await self._check_page(page)
+                # A public project page or a database file alone does not establish a login.
+                signed = await page.locator(
+                    'a[href*="/logout"], form[action*="/logout"], a[href^="/my/"], a[href^="https://freelancehunt.com/my/"], ' + BID_FORM).count()
+                if not signed:
+                    return "Не вижу признаков входа. Открой свой профиль в этой вкладке и нажми «Готово»."
             except BidSubmitError as exc:
                 return str(exc)
+            except PlaywrightError:
+                return "Страница ещё загружается. Дождись загрузки и нажми «Готово»."
+            self._login.unlink(missing_ok=True)
+            session.verified_url = page.url
             return ""
 
     # --- The remote screen ---
@@ -419,6 +470,8 @@ class BrowserBidder:
             remote = _Remote(password, [], None)
             try:
                 page = await self._raw_page() if vpn_token else await self._page()
+                if self.needs_login():
+                    bids = None
                 if vpn_token:
                     await vpn.open_settings(page)
                 elif bids:
@@ -427,9 +480,11 @@ class BrowserBidder:
                     await remote.prefill.send("Page.addScriptToEvaluateOnNewDocument", {
                         "source": prefill_script(bids), "worldName": "queue-helper"})
                 # If the site is asking the owner to sign in, share that exact page.
-                title = (await page.title()).lower()
-                if not vpn_token and not any(t in title for t in _CHALLENGE_TITLES) and "/login" not in page.url:
-                    await page.goto(bids[0]["url"] if bids else CHECK_URL, wait_until="commit")
+                if not vpn_token:
+                    on_site = _on_site(page.url)
+                    keep = on_site and (self.needs_login() or "/login" in page.url or await _challenge(page))
+                    if not keep and (bids or not on_site):
+                        await page.goto(bids[0]["url"] if bids else CHECK_URL, wait_until="commit")
                 await page.bring_to_front()
                 fd, secret = tempfile.mkstemp(prefix="vnc-")
                 try:
@@ -496,7 +551,7 @@ class BrowserBidder:
                 return None  # The tab may be navigating between projects.
 
     async def prepare_browser(self) -> None:
-        """Warm up the extension without navigating to a project."""
+        """Prepare Chrome without navigating to a project."""
         async with self._lock:
             await self._page()
 
@@ -566,10 +621,12 @@ class BrowserBidder:
             if display.returncode is not None:
                 raise RuntimeError("private virtual display did not start")
             playwright = await stack.enter_async_context(async_playwright())
+            direct = direct or os.getenv("FH_BROWSER_VPN") == "off"
             context = await launch(playwright, self._profile, self._display, direct=direct)
             stack.push_async_callback(context.close)
             page = context.pages[0] if context.pages else await context.new_page()
             page.set_default_timeout(30_000)
+            await self._reset_once(page)
             self._session = _Session(display, page, stack.pop_all(), direct=direct)
             return page
 
@@ -606,15 +663,25 @@ class BrowserBidder:
         with contextlib.suppress(Exception):
             await page.screenshot(path=str(self._profile.parent / "last_error.png"))
 
-    async def _open(self, page, url: str, *, want_form: bool = True):
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-        title = (await page.title()).lower()
-        if (response is not None and response.status in (403, 503)) or any(t in title for t in _CHALLENGE_TITLES):
+    async def _check_page(self, page, response=None) -> None:
+        if not _on_site(page.url):
+            raise BidSubmitError("session", "Открой Freelancehunt в этой вкладке и войди в свой аккаунт.")
+        if (response and response.headers.get("cf-mitigated") == "challenge") or await _challenge(page):
             raise BidSubmitError("session", CLOUDFLARE_CHECK)
-        if "/login" in page.url or await page.locator("input[type=password]").count():
-            raise BidSubmitError("session", "Сессия Freelancehunt истекла.")
-        if not want_form:
-            return None
+        if response and response.status in (403, 503):
+            raise BidSubmitError("session", f"Сайт вернул HTTP {response.status}. Проверь открытую вкладку.")
+        if "/login" in page.url or await page.locator("input[type=password]:visible").count():
+            raise BidSubmitError("session", "Нужен вход в Freelancehunt.")
+
+    async def _open(self, page, url: str):
+        # Consume this once. The normal confirmation after submitting still uses a fresh page.
+        verified = self._session.verified_url if self._session else ""
+        if self._session:
+            self._session.verified_url = ""
+        response = None
+        if not (verified == url == page.url):
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        await self._check_page(page, response)
         form = page.locator(BID_FORM).first
         try:
             await form.wait_for(state="attached", timeout=15_000)
@@ -671,6 +738,7 @@ class BrowserBidder:
         await form.locator("button[type=submit]").click()
         with contextlib.suppress(Exception):
             await page.wait_for_load_state("networkidle", timeout=30_000)
+        await self._check_page(page)
         errors = await page.locator(BID_FORM).locator("[class*=error], [class*=invalid]").all_inner_texts()
         errors = [" ".join(text.split()) for text in errors if text.strip()]
         # The form is replaced by the placed bid; a form that is still there means it was not accepted.

@@ -275,6 +275,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.recheck(bot, 1, **deps)
             bot.send_message.assert_not_awaited()
+            bidder.check_session.assert_awaited_once_with(background=True)
             self.assertEqual(store.data["autopilot_blocked"], "session")
             bidder.check_session.return_value = ""
             await bid_queue.recheck(bot, 1, **deps)
@@ -341,7 +342,8 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             cookies.write_bytes(b"saved profile")
             bidder = BrowserBidder(profile)
             self.assertTrue(bidder.signed_in())
-            page = Mock(is_closed=Mock(return_value=False))
+            page = Mock(is_closed=Mock(return_value=False), url="https://freelancehunt.com/my/portfolio",
+                        wait_for_load_state=AsyncMock(), goto=AsyncMock())
             resources = AsyncMock()
             bidder._session = _Session(Mock(returncode=None), page, resources, connected=True)
             helpers = [Mock(), Mock()]
@@ -353,10 +355,11 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0] for call in stop.await_args_list], helpers[::-1])
             prefill.detach.assert_awaited_once()
             self.assertIsNone(bidder.remote_password())
-            with (patch("app.browser.vpn.active", AsyncMock(return_value=True)),
-                  patch.object(bidder, "_open", new_callable=AsyncMock) as opened):
+            page.locator.return_value.count = AsyncMock(return_value=1)
+            with patch.object(bidder, "_check_page", new_callable=AsyncMock) as checked:
                 self.assertEqual(await bidder.check_session(), "")
-                self.assertIs(opened.await_args.args[0], page)
+                checked.assert_awaited_once_with(page)
+            page.goto.assert_not_awaited()
             resources.aclose.assert_not_awaited()
             self.assertEqual(cookies.read_bytes(), b"saved profile")
             await bidder.shutdown()
@@ -376,8 +379,9 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(bidder.remote_busy())
                 self.assertEqual(bidder.remote_password(), "password")
                 with patch.object(bidder, "_browse", new_callable=AsyncMock) as browse:
-                    self.assertEqual(await bidder.check_session(), "")
-                    browse.assert_awaited_once()
+                    # No live tab remains in this fixture. A cookie file is not proof of login.
+                    self.assertIn("Открой браузер", await bidder.check_session())
+                    browse.assert_not_awaited()
                 self.assertFalse(await bidder.close_remote(password="stale"))
                 stop.assert_not_awaited()
                 with patch.object(bid_queue, "REMOTE_MINUTES", 0), patch.object(bid_queue, "resume") as resume:

@@ -214,7 +214,7 @@ def autopilot_view(pilot: autopilot.Autopilot, settings: Settings, *, sent_today
                    signed_in: bool | None) -> View:
     skill_ids = [category.skill_id for category in settings.categories]
     return (formatting.format_autopilot(pilot, skill_ids, sent_today=sent_today, signed_in=signed_in),
-            keyboards.autopilot_keyboard(pilot, watch_url=settings.fh_remote_url))
+            keyboards.autopilot_keyboard(pilot, watch_url=settings.fh_remote_url, needs_login=signed_in is False))
 
 
 def limit_presets(settings: Settings, pilot: autopilot.Autopilot) -> tuple[int, ...]:

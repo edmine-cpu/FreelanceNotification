@@ -226,7 +226,8 @@ async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai
     await archive_expired(store, source)
     # What was sent before this visit leaves the queue first and is not counted as sent in it.
     await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings, ai_store=ai_store, source=source)
-    bids = await _prepared(user_id, store, ai_store, source, selected)
+    # A fresh login must finish before the first project or any prefill script is opened.
+    bids = [] if not bidder.signed_in() else await _prepared(user_id, store, ai_store, source, selected)
     password = await bidder.open_remote(bids)
     queued = len(bids)
     message = await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
@@ -302,13 +303,19 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
             for _ in range(placed):
                 bid_sent_now(user_id)
         if (await autopilot.load(store, settings, bidder)).owner_sends:
-            # Nothing to check: the bot sends nothing itself.
+            if not bidder.signed_in():
+                problem = await bidder.check_session(background=True) if timed_out else await bidder.check_session()
+                if problem:
+                    await _say(bot, chat_id, formatting.resume_failed(problem, timed_out=timed_out),
+                               keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
+                    return
+            # The bot sends nothing itself.
             await store.update_prefs(autopilot_blocked=None)
             left = len(_items(await store.prefs()))
             await _say(bot, chat_id, formatting.browser_report(placed, left, timed_out=timed_out),
                        keyboards.browser_report_keyboard(left))
             return
-        problem = await bidder.check_session()
+        problem = await bidder.check_session(background=True) if timed_out else await bidder.check_session()
         if problem:
             await store.update_prefs(autopilot_blocked="session")
             left = len(_items(await store.prefs()))
@@ -350,15 +357,15 @@ async def send_queue(bot, chat_id, *, user_id: int, store, settings, bidder, ai_
 
 
 async def recheck(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None) -> None:
-    """Freelancehunt showed the check: every RECHECK_MINUTES open the site again
-    on its own, in the usual way. Silent while it still fails; once it opens,
+    """Inspect only the current tab every RECHECK_MINUTES, without navigating.
+    Silent while it still fails; once it opens,
     lift the block, say so and send the queue."""
     if user_id in _RUNNING:
         return
     _RUNNING.add(user_id)
     _RECHECKED[user_id] = time.time()
     try:
-        problem = await bidder.check_session()
+        problem = await bidder.check_session(background=True)
         if problem:
             log.info("sign-in still blocked on recheck: %s", problem)
             return

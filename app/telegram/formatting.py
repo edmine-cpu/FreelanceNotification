@@ -271,7 +271,7 @@ def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, lef
     if problem == CLOUDFLARE_CHECK:
         done = f"✅ <b>Отправлено тобой: {placed}</b>\n" if placed else ""
         return (f"{done}{head}Ждут отправки: <b>{left}</b>.\n\n"
-                "Не удалось подтвердить вход. Возможно, Cloudflare снова запрашивает проверку. "
+                "Не удалось подтвердить вход. Во вкладке открыта проверка Cloudflare. "
                 "Нажми «📱 Открыть браузер», проверь страницу и нажми «Готово».")
     return ("⚠️ <b>Вход ещё не работает</b>\n"
             f"{head}{html.escape(problem)}\n\n"
@@ -377,7 +377,7 @@ def queue_status(*, now: float, tz: str | None, auto: bool, paused: bool, blocke
         return "⏸ Автопилот не в режиме «Авто»: сам не отправляю. Можно нажать «Отправить сейчас»."
     if blocked:
         nxt = f", следующая проверка около {_when(recheck_at, tz, now)}" if recheck_at and recheck_at > now else ""
-        return (f"🛡 Нужна проверка Cloudflare или вход. Проверяю сам раз в {recheck_minutes} мин{nxt}. "
+        return (f"🛡 Нужна проверка Cloudflare или вход. Проверяю сам раз в {recheck_minutes} мин{nxt}, без перезагрузки вкладки. "
                 "Быстрее: «📱 Открыть браузер» в «Автопилоте».")
     if site_until > now:
         return f"⏳ Лимит ставок Freelancehunt: отправлю после {_when(site_until, tz, now)}."
@@ -505,7 +505,7 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
     elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
         queued = f" В очереди: {pilot.queued}." if pilot.queued else ""
         warnings.append("⚠️ Нужна проверка Cloudflare или вход в Freelancehunt. Пока готовлю черновики, "
-                        f"но не отправляю.{queued} Проверяю сам раз в полчаса, быстрее: "
+                        f"но не отправляю.{queued} Проверяю открытую вкладку без перезагрузки. "
                         "«📱 Открыть браузер» в «Автопилоте».")
     elif (sent_today is not None and sent_today >= pilot.daily_limit
           and pilot.effective_mode == autopilot.MODE_AUTO):
