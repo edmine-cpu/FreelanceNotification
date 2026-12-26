@@ -2,5 +2,5 @@ aiogram>=3.13,<4
 httpx>=0.27,<1
 pydantic-settings>=2.6,<3
 aiofiles>=24,<25
-playwright==1.66.0
+patchright==1.64.4
 aiohttp>=3.9,<4

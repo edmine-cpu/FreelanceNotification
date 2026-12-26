@@ -16,7 +16,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 # Install Google's stable Linux package. Both the bot and login helper use this binary.
-RUN python -m playwright install chrome \
+RUN python -m patchright install chrome \
     && google-chrome-stable --version \
     && rm -rf /var/lib/apt/lists/*
 

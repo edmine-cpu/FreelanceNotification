@@ -3,10 +3,10 @@
 import os
 from pathlib import Path
 
-from playwright.async_api import BrowserContext, Playwright
+from patchright.async_api import BrowserContext, Playwright
 
 
-# Playwright ships one Chromium switch list for multiple browsers and platforms.
+# Patchright ships one Chromium switch list for multiple browsers and platforms.
 _SKIP_DEFAULTS = [
     # Edge, macOS and Windows switches absent from Linux Chrome Stable.
     "--disable-edgeupdater", "--edge-skip-compat-layer-relaunch", "--use-mock-keychain",

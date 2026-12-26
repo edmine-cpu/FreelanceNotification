@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from playwright.async_api import BrowserContext, Error, Page
+from patchright.async_api import BrowserContext, Error, Page
 
 EXTENSION = "hipncndjamdcmphkgngojegjblibadbe"
 POPUP = f"chrome-extension://{EXTENSION}/popup.html"

@@ -34,7 +34,7 @@ from app.browser.prefill import prefill_script
 from app.projects.age import MAX_AGE, can_bid
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page, CDPSession
+    from patchright.async_api import Page, CDPSession
 
 log = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ class BidSubmitError(Exception):
 _MONTHS = {name: number for number, name in enumerate(
     ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
      "октября", "ноября", "декабря"), start=1)}
-# Also handed to Playwright, which takes the IGNORECASE flag but not an inline "(?i)".
+# Also handed to Patchright, which takes the IGNORECASE flag but not an inline "(?i)".
 _SITE_LIMIT_RE = re.compile(r"достигнут лимит", re.IGNORECASE)
 _SITE_LIMIT_COUNT_RE = re.compile(r"(\d+)\s+став")
 _SITE_LIMIT_WHEN_RE = re.compile(r"(?i)после\s+(\d{1,2})\s+([а-яё]+),?\s+(\d{1,2}):(\d{2})")
@@ -406,7 +406,7 @@ class BrowserBidder:
 
     async def check_session(self, *, background: bool = False) -> str:
         """Inspect the visible tab without reloading it or starting a new browser."""
-        from playwright.async_api import Error as PlaywrightError
+        from patchright.async_api import Error as PatchrightError
 
         async with self._lock:
             if self.remote_busy():
@@ -426,7 +426,7 @@ class BrowserBidder:
                     return "Не вижу признаков входа. Открой свой профиль в этой вкладке и нажми «Готово»."
             except BidSubmitError as exc:
                 return str(exc)
-            except PlaywrightError:
+            except PatchrightError:
                 return "Страница ещё загружается. Дождись загрузки и нажми «Готово»."
             self._login.unlink(missing_ok=True)
             session.verified_url = page.url
@@ -538,7 +538,7 @@ class BrowserBidder:
 
     async def watch_frame(self) -> bytes | None:
         """Observe the running tab without opening a page, taking control or blocking submissions."""
-        from playwright.async_api import Error as PlaywrightError
+        from patchright.async_api import Error as PatchrightError
 
         self._watch_until = time.monotonic() + 3
         session = self._session
@@ -547,7 +547,7 @@ class BrowserBidder:
         async with self._capture_lock:
             try:
                 return await session.page.screenshot(type="jpeg", quality=72, timeout=2500)
-            except PlaywrightError:
+            except PatchrightError:
                 return None  # The tab may be navigating between projects.
 
     async def prepare_browser(self) -> None:
@@ -605,7 +605,7 @@ class BrowserBidder:
 
     async def _raw_page(self, *, direct: bool = False) -> "Page":
         """One private display, Chrome process and tab for all work under self._lock."""
-        from playwright.async_api import async_playwright
+        from patchright.async_api import async_playwright
 
         current = self._session
         if current:
@@ -640,11 +640,11 @@ class BrowserBidder:
         await self._browse(lambda page: self._fill_and_send(page, order, dry_run_screenshot), order.url)
 
     async def _browse(self, work, url: str) -> None:
-        from playwright.async_api import Error as PlaywrightError
+        from patchright.async_api import Error as PatchrightError
 
         try:
             page = await self._page()
-        except (OSError, RuntimeError, asyncio.TimeoutError, PlaywrightError) as exc:
+        except (OSError, RuntimeError, asyncio.TimeoutError, PatchrightError) as exc:
             log.warning("Chrome startup failed: %s", exc)
             raise BidSubmitError("failed", "Не получилось открыть браузер на сервере.") from None
         try:
@@ -652,7 +652,7 @@ class BrowserBidder:
         except BidSubmitError:
             await self._keep_screenshot(page)
             raise
-        except PlaywrightError as exc:
+        except PatchrightError as exc:
             await self._keep_screenshot(page)
             if self._session and self._session.connected and vpn.proxy_error(exc):
                 await self._vpn_failed()
