@@ -15,7 +15,9 @@ from app.projects import Project
 MODE_OFF = "off"      # notifications only
 MODE_DRAFT = "draft"  # the bid is prepared, the owner sends it with a button
 MODE_AUTO = "auto"    # the bid is prepared and sent
-MODES = (MODE_OFF, MODE_DRAFT, MODE_AUTO)
+# The bid is prepared and written into the form of the remote browser; only the owner sends it.
+MODE_BROWSER = "browser"
+MODES = (MODE_OFF, MODE_DRAFT, MODE_AUTO, MODE_BROWSER)
 
 # What to do with projects the filter is unsure about.
 MAYBE_NOTIFY = "notify"
@@ -32,6 +34,7 @@ PAUSE_FOREVER = float("inf")
 ACT_NONE = ""
 ACT_DRAFT = "draft"
 ACT_AUTO = "auto"
+ACT_QUEUE = "queue"  # prepare and put in the queue for the owner's browser
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,7 @@ class Autopilot:
     mode: str
     daily_limit: int
     off_skill_ids: frozenset[int] = frozenset()
-    # False when the server has no signed-in browser: "auto" then works as "draft".
+    # False when the server has no signed-in browser: "auto" and "browser" then work as "draft".
     can_submit: bool = False
     maybe: str = MAYBE_NOTIFY
     min_budget: int = 0
@@ -55,7 +58,12 @@ class Autopilot:
 
     @property
     def effective_mode(self) -> str:
-        return MODE_DRAFT if self.mode == MODE_AUTO and not self.can_submit else self.mode
+        return MODE_DRAFT if self.mode in (MODE_AUTO, MODE_BROWSER) and not self.can_submit else self.mode
+
+    @property
+    def owner_sends(self) -> bool:
+        """The bot never sends a bid itself: it fills the forms, the owner presses "send"."""
+        return self.effective_mode == MODE_BROWSER
 
     def budget_fits(self, project: Project, rates: dict[str, float] | None = None) -> bool:
         if not self.min_budget:
@@ -65,7 +73,8 @@ class Autopilot:
 
     def decide(self, project: Project, tier: str, *, rates: dict[str, float] | None = None,
                now: float | None = None) -> str:
-        """ACT_AUTO: prepare and send; ACT_DRAFT: prepare only; ACT_NONE: just notify."""
+        """ACT_AUTO: prepare and send; ACT_QUEUE: prepare for the owner's browser;
+        ACT_DRAFT: prepare only; ACT_NONE: just notify."""
         mode = self.effective_mode
         if mode == MODE_OFF or self.paused(now) or project.skill_id in self.off_skill_ids:
             return ACT_NONE
@@ -74,6 +83,8 @@ class Autopilot:
             return ACT_DRAFT if self.maybe == MAYBE_DRAFT else ACT_NONE
         if tier != "core" or not self.budget_fits(project, rates):
             return ACT_NONE
+        if mode == MODE_BROWSER:
+            return ACT_QUEUE
         return ACT_AUTO if mode == MODE_AUTO and not self.blocked else ACT_DRAFT
 
 

@@ -1,6 +1,7 @@
-"""The owner's helper in the remote browser: a small Chromium extension that writes
-the prepared bids into Freelancehunt's form and links the queued projects one after
-another. It never presses anything: the owner reads the bid and sends it."""
+"""The owner's helper in the remote browser: a small Chromium extension that opens
+Freelancehunt's bid form, writes the prepared bid into it and, once the owner has
+sent it, goes to the next queued project. It never sends a bid: the only button it
+presses is "Сделать ставку", which slides the form in; the owner reads and sends."""
 
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 _MANIFEST = {
     "manifest_version": 3,
     "name": "Отклики из очереди",
-    "version": "1.0",
+    "version": "1.1",
     "content_scripts": [{
         "matches": ["https://freelancehunt.com/*"],
         "js": ["bids.js", "fill.js"],
@@ -22,6 +23,21 @@ _FILL = r"""(() => {
   const FORM = "form#world_safe_bid_form, form#addbid";
   const at = BIDS.findIndex(bid => location.pathname.endsWith("/" + bid.id + ".html"));
   const bid = BIDS[at];
+
+  // This tab's memory: which bid the owner has just sent (sending), and the ones
+  // there is nothing left to do on (done): sent, or a page that takes no bid.
+  const KEY = "bids-helper";
+  const memory = () => {
+    try { return {done: [], ...JSON.parse(sessionStorage.getItem(KEY))}; } catch { return {done: []}; }
+  };
+  const remember = values => {
+    try { sessionStorage.setItem(KEY, JSON.stringify({...memory(), ...values})); } catch { /* the links still work */ }
+  };
+  const nextAfter = index => {
+    const {done, sending} = memory();
+    const rest = [...BIDS.slice(index + 1), ...BIDS.slice(0, Math.max(index, 0))];
+    return rest.find(other => !done.includes(other.id) && other.id !== sending);
+  };
 
   const panel = document.createElement("div");
   panel.style.cssText = "position:fixed;left:12px;bottom:12px;z-index:2147483647;width:520px;padding:14px 16px;" +
@@ -44,10 +60,14 @@ _FILL = r"""(() => {
   line(bid ? `Отклик ${at + 1} из ${BIDS.length}: ${bid.title}` : `Откликов в очереди: ${BIDS.length}`, "font-weight:bold");
   const status = line("", "margin-top:6px");
   if (!bid) {
-    link("Открыть первый →", BIDS[0]);
+    const {done, sending} = memory();
+    const next = nextAfter(BIDS.findIndex(other => other.id === sending));
+    if (next) link(done.length || sending ? "Открыть следующий →" : "Открыть первый →", next);
+    else status.textContent = "Все отклики пройдены. Вернись в Telegram и нажми «Готово».";
   } else {
     if (at > 0) link("← Назад", BIDS[at - 1]);
-    if (at + 1 < BIDS.length) link("Следующий →", BIDS[at + 1]);
+    const next = nextAfter(at);
+    if (next) link("Следующий →", next);
     else line("Это последний. Вернись в Telegram и нажми «Готово».", "margin-top:8px");
   }
   document.body.append(panel);
@@ -63,12 +83,65 @@ _FILL = r"""(() => {
     field.dispatchEvent(new Event("input", {bubbles: true}));
     field.dispatchEvent(new Event("change", {bubbles: true}));
   };
+
+  // The owner pressed the form's own button: once the form is gone, the bid is placed.
+  const noteSending = event => {
+    const form = event.target instanceof Element && event.target.closest(FORM);
+    if (form && event.isTrusted && (event.type === "submit" || event.target.closest("[type=submit]"))) {
+      remember({sending: bid.id});
+    }
+  };
+  document.addEventListener("submit", noteSending, true);
+  document.addEventListener("click", noteSending, true);
+
+  // The form is a side panel: slide it in, the way the page's own button does.
+  let opened = false, tries = 0, wait = 0;
+  const inView = form => {
+    const box = form.getBoundingClientRect();
+    return box.width > 0 && box.left >= 0 && box.right <= innerWidth + 1;
+  };
+  const openPanel = form => {
+    // Seen open once: when the owner closes the panel, it stays closed.
+    opened = opened || inView(form);
+    if (opened || tries >= 3 || wait-- > 0) return;
+    const button = [...document.querySelectorAll("button, [role=button]")].find(element =>
+      element.textContent.trim().toLowerCase().includes("сделать ставку") && element.getClientRects().length &&
+      !element.form && !element.closest("form"));  // never a button that sends a form
+    if (!button) return;
+    tries += 1;
+    wait = 3;
+    button.click();
+  };
+
+  let missing = 0, leaving = false, fresh = true;
   const tick = () => {
+    if (leaving) return;
     const form = document.querySelector(FORM);
     if (!form) {
-      status.textContent = "Формы на странице нет: отклик уже отправлен, проект закрыт или достигнут лимит.";
+      missing += 1;
+      const {done, sending} = memory();
+      const sent = sending === bid.id;
+      if (!sent) {
+        status.textContent = "Формы на странице нет: отклик уже отправлен, проект закрыт или достигнут лимит.";
+      } else if (missing < 5) {
+        status.textContent = "Проверяю, что отклик отправлен…";
+      }
+      // The form may be late on a slow page: wait for a few seconds before believing it is gone.
+      if (missing !== 5) return;
+      remember({done: [...done, bid.id], ...(sent ? {sending: null} : {})});
+      if (!sent) return;
+      leaving = true;
+      const next = nextAfter(at);
+      status.textContent = next ? "✅ Отправлено. Открываю следующий…"
+        : "✅ Отправлено, это был последний. Вернись в Telegram и нажми «Готово».";
+      if (next) setTimeout(() => { location.href = next.url; }, 1500);
       return;
     }
+    missing = 0;
+    // The page came back with the form still in it: the site did not take the bid.
+    if (fresh && memory().sending === bid.id) remember({sending: null});
+    fresh = false;
+    openPanel(form);
     const comment = form.querySelector("textarea[name=comment]");
     const amount = form.querySelector("input[name=amount]");
     const days = form.querySelector("input[name=days_to_deliver]");
@@ -81,7 +154,8 @@ _FILL = r"""(() => {
       .filter(([field]) => !field || !field.value.trim()).map(([, name]) => name);
     status.textContent = empty.length
       ? `Впиши сам: ${empty.join(", ")}.`
-      : `Вписано: текст, ${amount.value} ${currency}, ${days.value} дн. Нажми «Сделать ставку», проверь и отправь.`;
+      : `Вписано: текст, ${amount.value} ${currency}, ${days.value} дн. `
+        + (opened ? "Проверь и отправь." : "Нажми «Сделать ставку», проверь и отправь.");
   };
   tick();
   setInterval(tick, 700);

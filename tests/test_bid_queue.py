@@ -9,12 +9,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from app import autopilot
 from app.ai.policy import AI_OWNER_ID
 from app.browser import BidSubmitError, BrowserBidder, order_from_bid, prepared_bid, remote_link, site_limit
 from app.browser.freelancehunt import BidOrder
 from app.browser.prefill import write_extension
 from app.projects import Project
-from app.telegram import bid_queue, formatting
+from app.telegram import bid_queue, formatting, keyboards
 
 URL = "https://freelancehunt.com/project/x/{}.html"
 
@@ -56,7 +57,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                              bid_sent=Mock(return_value=False))
         settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv",
                                    fh_auto_submit_daily_limit=20, ai_auto_bid=False)
-        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.resume(self.bot, 1, user_id=AI_OWNER_ID, store=self.store, settings=settings,
                                    bidder=bidder, ai_store=self.ai_store)
         return self.bot.send_message.await_args.kwargs["text"]
@@ -113,7 +114,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         bot = AsyncMock()
         bidder = Mock(check_session=AsyncMock(), submit=AsyncMock())
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
-        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.send_queue(bot, 1, user_id=AI_OWNER_ID, store=self.store,
                                        settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store)
         bidder.check_session.assert_not_awaited()
@@ -178,7 +179,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.bot = AsyncMock()
         bidder = Mock(submit=submit, check_session=AsyncMock(return_value=""))
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
-        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.send_queue(self.bot, 1, user_id=AI_OWNER_ID, store=self.store,
                                        settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store,
                                        force=force, quiet=quiet)
@@ -257,7 +258,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
 
         bidder = Mock(submit=AsyncMock(side_effect=submit))
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
-        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.send_queue(AsyncMock(), 1, user_id=AI_OWNER_ID, store=store,
                                        settings=SimpleNamespace(fh_remote_url=""), bidder=bidder, ai_store=ai_store,
                                        quiet=True)
@@ -272,7 +273,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
         deps = dict(user_id=AI_OWNER_ID, store=store, settings=SimpleNamespace(fh_remote_url=""), bidder=bidder,
                     ai_store=ai_store)
-        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7))):
+        with patch("app.autopilot.load", AsyncMock(return_value=SimpleNamespace(daily_limit=7, owner_sends=False))):
             await bid_queue.recheck(bot, 1, **deps)
             bot.send_message.assert_not_awaited()
             self.assertEqual(store.data["autopilot_blocked"], "session")
@@ -404,6 +405,38 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ждут отправки: <b>3</b>", text)
         self.assertEqual(marked, {"1", "2"})
 
+    async def test_browser_mode_reports_the_visit_without_a_check_of_its_own(self):
+        store = Store({"autopilot_mode": "browser", "autopilot_blocked": "session", "autopilot_queue": [
+            {"id": pid, "v": f"v{pid}", "msg": 100, "at": 0} for pid in ("1", "2")]})
+        ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
+        source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid == "1"))
+        bidder = Mock(close_remote=AsyncMock(return_value=True), check_session=AsyncMock(), submit=AsyncMock())
+        settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv")
+        bot = AsyncMock()
+        await bid_queue.resume(bot, 7, user_id=AI_OWNER_ID, store=store, settings=settings, bidder=bidder,
+                               ai_store=ai_store, source=source)
+        bidder.check_session.assert_not_awaited()
+        bidder.submit.assert_not_awaited()
+        bidder.note_manual.assert_called_once_with(1)
+        self.assertNotIn("autopilot_blocked", store.data)
+        self.assertEqual([i["id"] for i in store.data["autopilot_queue"]], ["2"])
+        report = bot.send_message.await_args.kwargs
+        self.assertIn("Отправлено тобой: 1", report["text"])
+        self.assertIn("Ждут отправки: <b>1</b>", report["text"])
+        self.assertEqual(report["reply_markup"].inline_keyboard[0][0].callback_data, "ap:remote")
+
+    async def test_browser_mode_stops_every_sender_before_the_site(self):
+        store = Store({"autopilot_mode": "browser"})
+        bidder = Mock(submit=AsyncMock())
+        pilot = await autopilot.load(store, SimpleNamespace(), bidder)
+        with self.assertRaises(BidSubmitError) as caught:
+            bid_queue.leave_to_owner(pilot)
+        item = await bid_queue.enqueue(store, "1", "v1", 5, caught.exception, manual=True)
+        self.assertEqual((item["why"], item["src"]), ("browser", "manual"))
+        self.assertIn("он уже будет вписан", formatting.queued_note(item, 15))
+        rows = keyboards.queue_keyboard(["1"], owner_sends=True).inline_keyboard
+        self.assertEqual(rows[0][0].callback_data, "ap:remote")
+
     def test_prepared_bid_has_a_price_for_every_form_currency(self):
         order = order_from_bid(URL.format(1), bid("1"))
         prepared = prepared_bid("1", "</script> CRM", order)
@@ -416,8 +449,11 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(data.removeprefix("const BIDS = ").rstrip(";\n")), [prepared])
             fill = (Path(tmp) / "x" / "fill.js").read_text(encoding="utf-8")
         # The owner sends the bid, not the helper.
-        for forbidden in (".click(", ".submit(", "requestSubmit"):
+        for forbidden in (".submit(", "requestSubmit"):
             self.assertNotIn(forbidden, fill)
+        # Its only click slides the form in, on a button outside any form.
+        self.assertEqual(fill.count(".click("), 1)
+        self.assertIn('!element.form && !element.closest("form")', fill)
 
     def test_an_expired_sign_in_still_asks_to_open_the_browser(self):
         self.assertIn("Открой браузер ещё раз", formatting.resume_failed("Сессия Freelancehunt истекла."))

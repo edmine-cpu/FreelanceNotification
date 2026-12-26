@@ -5,7 +5,10 @@ the queue screen, and are tried again on their own: after the check (resume,
 or recheck every RECHECK_MINUTES), once a cap lifts (send_queue), and a browser
 failure up to MAX_TRIES times, RETRY_MINUTES apart. A bid leaves the queue only
 when it is sent or when the owner removes it: one that cannot go out on its own
-is held ("hold"), without further tries, for the owner's button or browser."""
+is held ("hold"), without further tries, for the owner's button or browser.
+
+In the "browser" mode nothing is tried: every complete bid waits here until the
+owner opens the remote browser, finds it in the form and sends it."""
 
 import asyncio
 import logging
@@ -22,7 +25,8 @@ log = logging.getLogger(__name__)
 QUEUE_KEY = "autopilot_queue"
 # Why a bid waits; BidSubmitError reasons that put it in the queue.
 WHY_SESSION, WHY_SITE_LIMIT, WHY_LIMIT, WHY_FAILED = "session", "site_limit", "limit", "failed"
-REASONS = frozenset({WHY_SESSION, WHY_SITE_LIMIT, WHY_LIMIT, WHY_FAILED})
+WHY_BROWSER = "browser"
+REASONS = frozenset({WHY_SESSION, WHY_SITE_LIMIT, WHY_LIMIT, WHY_FAILED, WHY_BROWSER})
 # A failed browser run is tried again this many times in all, this far apart.
 MAX_TRIES = 3
 RETRY_MINUTES = 15
@@ -41,6 +45,13 @@ def _items(prefs: dict) -> list[dict]:
         return []
     return [item for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str)
             and isinstance(item.get("v"), str)]
+
+
+def leave_to_owner(pilot) -> None:
+    """Called right before every submit: in the "browser" mode the bid goes to
+    the queue instead, and only the owner sends it."""
+    if pilot is not None and pilot.owner_sends:
+        raise BidSubmitError(WHY_BROWSER, "Отправляешь ты: отклик ждёт в форме браузера.")
 
 
 def items(prefs: dict) -> list[dict]:
@@ -221,6 +232,13 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
             bidder.note_manual(placed)
             for _ in range(placed):
                 bid_sent_now(user_id)
+        if (await autopilot.load(store, settings, bidder)).owner_sends:
+            # Nothing to check: the bot sends nothing itself.
+            await store.update_prefs(autopilot_blocked=None)
+            left = len(_items(await store.prefs()))
+            await _say(bot, chat_id, formatting.browser_report(placed, left, timed_out=timed_out),
+                       keyboards.browser_report_keyboard(left))
+            return
         problem = await bidder.check_session()
         if problem:
             await store.update_prefs(autopilot_blocked="session")
@@ -324,10 +342,11 @@ async def _drain(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
             continue
         PLACING.add(key)
         try:
+            leave_to_owner(pilot)
             await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit)
         except BidSubmitError as exc:
             marked = _mark(item, exc, now) if exc.reason in REASONS else None
-            if exc.reason in {WHY_LIMIT, WHY_SITE_LIMIT, WHY_SESSION}:
+            if exc.reason in {WHY_LIMIT, WHY_SITE_LIMIT, WHY_SESSION, WHY_BROWSER}:
                 stopped = formatting.bulk_stop_reason(exc) if exc.reason == WHY_LIMIT else str(exc)
                 keep.append(marked)
                 if exc.reason == WHY_SESSION:

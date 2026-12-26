@@ -62,6 +62,15 @@ class ResolveTests(unittest.TestCase):
         maybe = autopilot.resolve({"autopilot_maybe": "draft"}, default_limit=20, can_submit=True)
         self.assertEqual(maybe.decide(project(), "maybe"), autopilot.ACT_DRAFT)
 
+    def test_browser_mode_prepares_for_the_owner_even_when_blocked(self):
+        pilot = autopilot.resolve({"autopilot_mode": "browser", "autopilot_blocked": "session"},
+                                  default_limit=20, can_submit=True)
+        self.assertTrue(pilot.owner_sends)
+        self.assertEqual(pilot.decide(project(), "core"), autopilot.ACT_QUEUE)
+        self.assertEqual(pilot.decide(project(), "maybe"), autopilot.ACT_NONE)
+        no_browser = autopilot.resolve({"autopilot_mode": "browser"}, default_limit=20, can_submit=False)
+        self.assertEqual((no_browser.effective_mode, no_browser.owner_sends), (autopilot.MODE_DRAFT, False))
+
     def test_pause_runs_out(self):
         paused = autopilot.resolve({"autopilot_pause_until": 2000.0}, default_limit=20, can_submit=True)
         self.assertEqual(paused.decide(project(), "core", now=1000), autopilot.ACT_NONE)
@@ -160,6 +169,24 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         bidder = Mock(submit=AsyncMock())
         bot, generator = await self.run_project({"autopilot_pause_until": "inf"}, bidder)
         generator.generate_bid.assert_not_awaited()
+
+    async def test_browser_mode_queues_the_bid_and_never_sends_it(self):
+        bidder = Mock(submit=AsyncMock(), remote_password=Mock(return_value=None),
+                      site_limit_until=Mock(return_value=0), sent_today=Mock(return_value=0))
+        bot, _ = await self.run_project({"autopilot_mode": "browser"}, bidder)
+        item, = self.prefs["autopilot_queue"]
+        self.assertEqual((item["id"], item["why"], item["msg"]), ("1", "browser", 555))
+        self.assertIn("он уже будет вписан в форму", bot.edit_message_text.await_args.kwargs["text"])
+        self.assertEqual(bot.send_message.await_count, 1)  # no alert about the sign-in
+        notifier = NotifierLoop(bot, Mock(prefs=AsyncMock(return_value=dict(self.prefs))), Mock(),
+                                SimpleNamespace(telegram_chat_id="1"), bid_generator=Mock(store=Mock()),
+                                user_id=AI_OWNER_ID, bidder=bidder)
+        with patch("app.telegram.bid_queue.send_queue", AsyncMock()) as send, \
+                patch("app.telegram.bid_queue.recheck", AsyncMock()) as recheck:
+            await notifier.send_queue()
+        send.assert_not_called()
+        recheck.assert_not_called()
+        bidder.submit.assert_not_awaited()
 
     async def test_maybe_projects_follow_the_owners_choice(self):
         bidder = Mock(submit=AsyncMock())

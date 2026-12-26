@@ -155,6 +155,7 @@ async def _submit(bot, bidder, store: StateStore, settings: Settings, ai_store: 
     The check, a cap or a browser failure puts it in the queue, tried again on its own."""
     pilot = await autopilot.load(store, settings, bidder)
     try:
+        bid_queue.leave_to_owner(pilot)
         await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit, manual=True)
     except BidSubmitError as exc:
         if exc.reason in bid_queue.REASONS:
@@ -539,7 +540,8 @@ async def bulk_bids(callback: CallbackQuery, settings: Settings, store: StateSto
         pilot = await autopilot.load(store, settings, bidder)
         sent_today = common.sent_today(bidder)
         await common.edit(
-            callback, formatting.format_bulk_confirm(len(projects), sent_today, pilot.daily_limit),
+            callback, formatting.format_bulk_confirm(len(projects), sent_today, pilot.daily_limit,
+                                                     owner_sends=pilot.owner_sends),
             keyboards.bulk_confirm_keyboard(len(projects),
                                             can_go=sent_today is None or sent_today < pilot.daily_limit))
         return
@@ -590,6 +592,7 @@ async def _bulk_run(bot, user_id: int, message_id: int, projects: list[Project],
                     continue
                 pilot = await autopilot.load(store, settings, bidder)
                 try:
+                    bid_queue.leave_to_owner(pilot)
                     await bidder.submit(order_from_bid(project.url, result), daily_limit=pilot.daily_limit,
                                         manual=True)
                 except BidSubmitError as exc:

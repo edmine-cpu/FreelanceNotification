@@ -327,9 +327,11 @@ class NotifierLoop:
         try:
             note = ""
             key = (self._user_id, project.id)
-            if action == autopilot.ACT_AUTO and can_submit and not bid_gap(result) and key not in PLACING:
+            if action in (autopilot.ACT_AUTO, autopilot.ACT_QUEUE) and can_submit and not bid_gap(result) \
+                    and key not in PLACING:
                 PLACING.add(key)
                 try:
+                    bid_queue.leave_to_owner(pilot)
                     await self._bidder.submit(order_from_bid(project.url, result),
                                               daily_limit=pilot.daily_limit if pilot else None)
                 except BidSubmitError as exc:
@@ -338,6 +340,7 @@ class NotifierLoop:
                         await self._stop_autopilot(str(exc))
                     elif exc.reason in bid_queue.REASONS:
                         # A cap or a browser failure: the bid waits and is tried again on its own.
+                        # In the "browser" mode it waits for the owner.
                         item = await bid_queue.enqueue(self._store, project.id, str(result.get("version", "")),
                                                        message_id, exc)
                         note = formatting.queued_note(item, bid_queue.RETRY_MINUTES)
@@ -367,9 +370,9 @@ class NotifierLoop:
             log.exception("auto bid delivery failed for project %s", project.id)
 
     async def _needs_you(self, message_id: int | None, action: str, text: str) -> None:
-        """In the "auto" mode the owner does not watch every project, and an
+        """In the "auto" and "browser" modes the owner does not watch every project, and an
         edited message makes no sound: say separately that this one is theirs."""
-        if action != autopilot.ACT_AUTO:
+        if action not in (autopilot.ACT_AUTO, autopilot.ACT_QUEUE):
             return
         try:
             await self._bot.send_message(

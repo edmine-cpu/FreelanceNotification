@@ -408,14 +408,16 @@ def autopilot_blocked_keyboard(*, remote: bool = False) -> InlineKeyboardMarkup:
     )
 
 
-def queue_keyboard(project_ids: list[str]) -> InlineKeyboardMarkup:
-    """The queue screen: send now, remove one bid (by its number), clear."""
+def queue_keyboard(project_ids: list[str], *, owner_sends: bool = False) -> InlineKeyboardMarkup:
+    """The queue screen: send now, remove one bid (by its number), clear.
+    owner_sends: the owner sends from the browser, the bot does not."""
     refresh = _button("🔄 Обновить", CALLBACK_QUEUE)
     if not project_ids:
         return _markup([refresh], [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()])
     remove = [_button(f"✖️ {number}", f"{CALLBACK_QUEUE}:del:{pid}") for number, pid in enumerate(project_ids, 1)]
     return _markup(
-        [_button("📤 Отправить сейчас", f"{CALLBACK_QUEUE}:go"), refresh],
+        [_button("📱 Открыть браузер", "ap:remote") if owner_sends
+         else _button("📤 Отправить сейчас", f"{CALLBACK_QUEUE}:go"), refresh],
         *(remove[i:i + 5] for i in range(0, len(remove), 5)),
         [_button("🗑 Очистить очередь", f"{CALLBACK_QUEUE}:clear")],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), _menu()],
@@ -428,6 +430,10 @@ def queue_clear_keyboard() -> InlineKeyboardMarkup:
 
 def queue_report_keyboard() -> InlineKeyboardMarkup:
     return _markup([_queue_button(), _hide()])
+
+
+def browser_report_keyboard(left: int) -> InlineKeyboardMarkup:
+    return _markup([_button("📱 Открыть браузер", "ap:remote")] if left else [], [_queue_button(left), _hide()])
 
 
 def remote_screen_keyboard(link: str) -> InlineKeyboardMarkup:
@@ -453,6 +459,8 @@ def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None) 
     mode = pilot.effective_mode
     rows = [
         [_choice("Авто: отправляю сам", "ap:mode:auto", mode == autopilot.MODE_AUTO)] if pilot.can_submit else [],
+        [_choice("Браузер: заполняю, отправляешь ты", "ap:mode:browser", mode == autopilot.MODE_BROWSER)]
+        if pilot.can_submit else [],
         [_choice("Черновики: отправляешь ты", "ap:mode:draft", mode == autopilot.MODE_DRAFT)],
         [_choice("Выкл: только уведомления", "ap:mode:off", mode == autopilot.MODE_OFF)],
         [_button("🎚 Лимит", "ap:limit"), _button("📂 Категории", "ap:cats")],
@@ -462,6 +470,8 @@ def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None) 
     if pilot.blocked and mode == autopilot.MODE_AUTO:
         rows.append([_button("📱 Открыть браузер", "ap:remote"),
                      _button("▶️ Я прошёл, продолжай", "ap:unblock")])
+    if mode == autopilot.MODE_BROWSER:
+        rows.append([_button("📱 Открыть браузер", "ap:remote")])
     if mode != autopilot.MODE_OFF:
         rows.append([_button("▶️ Продолжить", "ap:resume")] if pilot.paused(now)
                     else [_button("⏸ Пауза автопилота", "ap:pause")])

@@ -242,8 +242,8 @@ RESUME_STARTED = "Проверяю вход. Потом отправлю отк�
 
 def remote_opened(minutes: int, queued: int) -> str:
     if queued:
-        how = (f"Откликов готово: <b>{queued}</b>. Открой ссылку на телефоне: текст, сумма и срок уже вписаны. "
-               "Нажми «Сделать ставку», проверь, отправь и переходи к следующему в панели внизу страницы. "
+        how = (f"Откликов готово: <b>{queued}</b>. Открой ссылку: форма уже открыта, текст, сумма и срок вписаны. "
+               "Проверь и отправь, следующий откроется сам. "
                "В конце нажми «Готово», отправленные отмечу сам.")
     else:
         how = "Открой ссылку на телефоне, пройди проверку Cloudflare или войди в аккаунт, потом нажми «Готово»."
@@ -272,6 +272,16 @@ def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, lef
     return ("⚠️ <b>Вход ещё не работает</b>\n"
             f"{head}{html.escape(problem)}\n\n"
             "Открой браузер ещё раз. Очередь откликов сохранена.")
+
+
+def browser_report(placed: int, left: int, *, timed_out: bool = False) -> str:
+    """After a visit in the "browser" mode: what the owner sent and what still waits."""
+    lines = ["📱 Браузер закрылся по времени."] if timed_out else []
+    if placed:
+        lines.append(f"✅ <b>Отправлено тобой: {placed}</b>")
+    lines.append(f"Ждут отправки: <b>{left}</b>. Открой браузер ещё раз: они уже будут вписаны в форму." if left
+                 else "Очередь пуста. Новые отклики подготовлю и впишу в форму сам.")
+    return "\n".join(lines)
 
 
 def site_limit_alert(cause: str) -> str:
@@ -319,12 +329,15 @@ QUEUE_WHY = {
     "site_limit": "⏳ лимит ставок Freelancehunt",
     "limit": "⏳ дневной лимит бота",
     "failed": "⚠️ сбой браузера",
+    "browser": "📱 готов, отправляешь ты",
 }
 
 
 def queued_note(item: dict, retry_minutes: int) -> str:
     """The line under a bid that went to the queue instead of the site."""
     why = item.get("why")
+    if why == "browser":
+        return "В очереди. Нажми «📱 Открыть браузер» в «⏳ Очередь»: он уже будет вписан в форму, останется отправить."
     if why == "site_limit":
         return "Не отправил: лимит ставок Freelancehunt. В очереди, отправлю сам, когда он снимется."
     if why == "limit":
@@ -350,8 +363,10 @@ QUEUE_SHOWN = 10
 
 def queue_status(*, now: float, tz: str | None, auto: bool, paused: bool, blocked: bool,
                  recheck_at: float | None, recheck_minutes: int, site_until: float,
-                 sent_today: int, daily_limit: int) -> str:
+                 sent_today: int, daily_limit: int, owner_sends: bool = False) -> str:
     """When the queue goes out on its own, or why it does not."""
+    if owner_sends:
+        return "📱 Нажми «Открыть браузер»: отклики уже будут вписаны в форму, останется отправить."
     if paused:
         return "⏸ Автопилот на паузе: сам не отправляю. Можно нажать «Отправить сейчас»."
     if not auto:
@@ -369,9 +384,12 @@ def queue_status(*, now: float, tz: str | None, auto: bool, paused: bool, blocke
 
 
 def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now: float, tz: str | None,
-                 max_tries: int) -> str:
+                 max_tries: int, owner_sends: bool = False) -> str:
     """The queue screen: every waiting bid, why it waits and what happens next."""
     if not entries:
+        if owner_sends:
+            return ("⏳ <b>Очередь откликов пуста</b>\n\n"
+                    "Сюда попадают готовые отклики. В браузере они уже вписаны в форму, отправляешь ты.")
         return ("⏳ <b>Очередь откликов пуста</b>\n\n"
                 "Сюда попадают готовые отклики, которые не ушли: проверка Cloudflare, лимит ставок "
                 "Freelancehunt или бота, сбой браузера. Я повторяю их сам и пишу, когда отправил.")
@@ -430,6 +448,8 @@ def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str
         return f"на паузе, ещё {duration(pilot.pause_until - now)}"
     if mode == autopilot.MODE_AUTO and pilot.blocked:
         return "остановлен, нужен вход"
+    if mode == autopilot.MODE_BROWSER:
+        return "заполняю формы, отправляешь ты"
     return "отправляю сам" if mode == autopilot.MODE_AUTO else "готовлю черновики"
 
 
@@ -486,6 +506,8 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
         warnings.append("⚠️ Лимит на сегодня исчерпан. Дальше готовлю черновики.")
     elif pilot.queued and pilot.effective_mode == autopilot.MODE_AUTO:
         warnings.append(f"⏳ В очереди откликов: {pilot.queued}. Отправлю сам, подробности в «⏳ Очередь».")
+    elif pilot.queued and pilot.owner_sends:
+        warnings.append(f"📱 Готовы к отправке: {pilot.queued}. Открой браузер в «⏳ Очередь», они уже вписаны в форму.")
     if warnings:
         lines += ["", *warnings]
     return "\n".join(lines + footer)
@@ -611,7 +633,8 @@ def format_category_rename(name: str, error: str = "") -> str:
 
 # --- Autopilot ---
 
-MODE_NAMES = {autopilot.MODE_AUTO: "Авто", autopilot.MODE_DRAFT: "Черновики", autopilot.MODE_OFF: "Выключен"}
+MODE_NAMES = {autopilot.MODE_AUTO: "Авто", autopilot.MODE_BROWSER: "Браузер",
+              autopilot.MODE_DRAFT: "Черновики", autopilot.MODE_OFF: "Выключен"}
 MAYBE_NAMES = {autopilot.MAYBE_NOTIFY: "только уведомляю", autopilot.MAYBE_DRAFT: "готовлю черновик",
                autopilot.MAYBE_SKIP: "не присылаю"}
 
@@ -632,7 +655,9 @@ def format_autopilot(pilot: autopilot.Autopilot, skill_ids: list[int], *, sent_t
     now = time.time() if now is None else now
     lines = [
         "⚡ <b>Автопилот</b>",
-        "Готовлю и отправляю отклики на подходящие проекты сам. Текст и цену считает ИИ по твоему профилю.",
+        ("Готовлю отклики на подходящие проекты и вписываю их в форму. Ты открываешь браузер и отправляешь. "
+         if pilot.owner_sends else "Готовлю и отправляю отклики на подходящие проекты сам. ")
+        + "Текст и цену считает ИИ по твоему профилю.",
     ]
     if pilot.effective_mode != autopilot.MODE_OFF and pilot.paused(now):
         left = "" if pilot.pause_until == autopilot.PAUSE_FOREVER else f", ещё {duration(pilot.pause_until - now)}"
@@ -766,7 +791,7 @@ def format_balance_input(balance: dict | None, tz: str | None, error: str = "") 
 BULK_ITEMS = 8
 
 
-def format_bulk_confirm(count: int, sent_today: int | None, limit: int) -> str:
+def format_bulk_confirm(count: int, sent_today: int | None, limit: int, *, owner_sends: bool = False) -> str:
     lines = ["⚡ <b>Откликнуться на все</b>",
              f"Без отклика: <b>{count}</b> "
              + plural(count, "подходящий проект", "подходящих проекта", "подходящих проектов")]
@@ -777,7 +802,9 @@ def format_bulk_confirm(count: int, sent_today: int | None, limit: int) -> str:
     if left == 0:
         lines.append("Лимит на сегодня исчерпан. Поднять его можно в «Автопилот» → «Лимит».")
     else:
-        lines.append("На каждый проект подготовлю отклик и сразу отправлю. Если своей цены нет, ставлю бюджет "
+        lines.append("На каждый проект подготовлю отклик и "
+                     + ("впишу его в форму, отправишь в браузере. " if owner_sends else "сразу отправлю. ")
+                     + "Если своей цены нет, ставлю бюджет "
                      "заказчика. Отклик без цены и бюджета или с незаполненным местом не отправляю: "
                      "покажу его в итоге.")
     return "\n".join(lines)
@@ -810,10 +837,16 @@ def _bulk_items(items: list[tuple[Project, str]]) -> list[str]:
 def format_bulk_summary(*, sent: int, needs: list[tuple[Project, str]], failed: list[tuple[Project, str]],
                         skipped: int = 0, stopped: str = "", left: int = 0,
                         queued: list[tuple[Project, str]] | None = None) -> str:
-    lines = ["⚡ <b>Отклики отправлены</b>" if sent else "⚡ <b>Ни один отклик не ушёл</b>",
-             f"✅ Отправлено: <b>{sent}</b>"]
+    # The "browser" mode: the bids are ready, the owner sends them.
+    yours = bool(queued) and all(why == QUEUE_WHY["browser"] for _, why in queued)
+    if yours:
+        lines = ["⚡ <b>Отклики готовы</b>"]
+    else:
+        lines = ["⚡ <b>Отклики отправлены</b>" if sent else "⚡ <b>Ни один отклик не ушёл</b>",
+                 f"✅ Отправлено: <b>{sent}</b>"]
     if queued:
-        lines += ["", f"⏳ В очереди, отправлю сам: <b>{len(queued)}</b>", *_bulk_items(queued)]
+        lines += ["", ("📱 Готовы, отправь через браузер в «⏳ Очередь»" if yours else "⏳ В очереди, отправлю сам")
+                  + f": <b>{len(queued)}</b>", *_bulk_items(queued)]
     if needs:
         lines += ["", f"✍️ Нужен ты: <b>{len(needs)}</b>", *_bulk_items(needs)]
     if failed:

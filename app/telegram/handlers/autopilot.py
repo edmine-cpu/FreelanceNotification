@@ -69,7 +69,7 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
     toast = ""
 
     if section == "mode" and value in autopilot.MODES:
-        if value == autopilot.MODE_AUTO and not pilot.can_submit:
+        if value in (autopilot.MODE_AUTO, autopilot.MODE_BROWSER) and not pilot.can_submit:
             await callback.answer(_NO_BROWSER, show_alert=True)
             return
         if value == autopilot.MODE_AUTO and pilot.effective_mode != autopilot.MODE_AUTO and parts[2:] != ["ok"]:
@@ -77,7 +77,9 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
                        keyboards.autopilot_confirm_keyboard())
             await callback.answer()
             return
-        await store.update_prefs(autopilot_mode=value)
+        # The "browser" mode sends nothing itself, so a refused sign-in no longer stops it.
+        await store.update_prefs(autopilot_mode=value,
+                                 **({"autopilot_blocked": None} if value == autopilot.MODE_BROWSER else {}))
         toast = f"Режим: {formatting.MODE_NAMES[value]}"
     elif section == "limit":
         limit = _int(value)
@@ -165,6 +167,9 @@ async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, 
         if ai_store is not None and ai_store.bid_sent(user_id, item["id"]):
             continue
         project = await bid_queue.find_project(store, item, source)
+        if pilot.owner_sends:
+            # Why it did not go out before does not matter any more.
+            item = {**item, "why": bid_queue.WHY_BROWSER, "hold": False}
         entries.append((item, project))
     tz = getattr(settings, "ai_cost_timezone", None)
     try:
@@ -175,9 +180,11 @@ async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, 
         now=now, tz=tz, auto=pilot.effective_mode == autopilot.MODE_AUTO, paused=pilot.paused(now),
         blocked=bool(pilot.blocked), recheck_at=bid_queue.recheck_at(user_id),
         recheck_minutes=bid_queue.RECHECK_MINUTES, site_until=site_until,
-        sent_today=common.sent_today(bidder) or 0, daily_limit=pilot.daily_limit)
-    text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES)
-    return text, keyboards.queue_keyboard([item["id"] for item, _ in entries[:formatting.QUEUE_SHOWN]])
+        sent_today=common.sent_today(bidder) or 0, daily_limit=pilot.daily_limit, owner_sends=pilot.owner_sends)
+    text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES,
+                                   owner_sends=pilot.owner_sends)
+    return text, keyboards.queue_keyboard([item["id"] for item, _ in entries[:formatting.QUEUE_SHOWN]],
+                                          owner_sends=pilot.owner_sends)
 
 
 async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Settings, store: StateStore,
@@ -202,6 +209,11 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
             return
         if bid_queue.busy(user_id):
             await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
+            return
+        if (await autopilot.load(store, settings, bidder)).owner_sends:
+            # The button of an older message: the owner sends from the browser.
+            await _check_flow(callback, "remote", "", settings=settings, store=store, bidder=bidder,
+                              ai_store=ai_store, source=source)
             return
         chat_id = callback.message.chat.id if callback.message else user_id
         deps = dict(user_id=user_id, store=store, settings=settings, bidder=bidder, ai_store=ai_store, source=source)
