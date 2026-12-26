@@ -343,7 +343,7 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bidder.signed_in())
             page = Mock(is_closed=Mock(return_value=False))
             resources = AsyncMock()
-            bidder._session = _Session(Mock(returncode=None), page, resources)
+            bidder._session = _Session(Mock(returncode=None), page, resources, connected=True)
             helpers = [Mock(), Mock()]
             prefill = AsyncMock()
             bidder._remote = _Remote("password", helpers, prefill)
@@ -353,7 +353,8 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0] for call in stop.await_args_list], helpers[::-1])
             prefill.detach.assert_awaited_once()
             self.assertIsNone(bidder.remote_password())
-            with patch.object(bidder, "_open", new_callable=AsyncMock) as opened:
+            with (patch("app.browser.vpn.active", AsyncMock(return_value=True)),
+                  patch.object(bidder, "_open", new_callable=AsyncMock) as opened):
                 self.assertEqual(await bidder.check_session(), "")
                 self.assertIs(opened.await_args.args[0], page)
             resources.aclose.assert_not_awaited()
