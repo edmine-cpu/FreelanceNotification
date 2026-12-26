@@ -93,7 +93,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
                       fetch_project=AsyncMock(return_value=project()),
                       has_my_bid=AsyncMock(return_value=False))
         self.bidder = Mock(submit=AsyncMock(), sent_today=Mock(return_value=3), signed_in=Mock(return_value=True),
-                           close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""))
+                           resume_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""))
         screener = Mock(screen=AsyncMock(return_value=SimpleNamespace(tier="core")))
         self.dp = build_dispatcher(self.settings, self.registry, Mock(return_value=generator), source,
                                    ai_store=self.store, bidder=self.bidder, screener=screener)

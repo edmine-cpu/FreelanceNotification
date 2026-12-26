@@ -172,7 +172,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         generator.generate_bid.assert_not_awaited()
 
     async def test_browser_mode_queues_the_bid_and_never_sends_it(self):
-        bidder = Mock(submit=AsyncMock(), remote_password=Mock(return_value=None),
+        bidder = Mock(submit=AsyncMock(), remote_busy=Mock(return_value=False),
                       site_limit_until=Mock(return_value=0), sent_today=Mock(return_value=0))
         bot, _ = await self.run_project({"autopilot_mode": "browser"}, bidder)
         item, = self.prefs["autopilot_queue"]
@@ -265,7 +265,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
             self.prefs.update(values)
 
         store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
-        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=4_000_000_000),
+        bidder = Mock(remote_busy=Mock(return_value=False), site_limit_until=Mock(return_value=4_000_000_000),
                       sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
         generator = Mock(store=Mock())
         notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
@@ -300,7 +300,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
             self.prefs.update(values)
 
         store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock(side_effect=update))
-        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=0),
+        bidder = Mock(remote_busy=Mock(return_value=False), site_limit_until=Mock(return_value=0),
                       sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
         notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
                                 bid_generator=Mock(store=Mock()), user_id=AI_OWNER_ID, bidder=bidder)
@@ -323,7 +323,7 @@ class AutopilotLoopTests(unittest.IsolatedAsyncioTestCase):
         self.prefs = {"autopilot_queue": [{"id": "1", "v": "v1", "msg": 5, "published_ts": int(time.time()), "at": 2_000_000_000,
                                            "why": "failed", "tries": 1, "next": 4_000_000_000}]}
         store = Mock(prefs=AsyncMock(side_effect=lambda: dict(self.prefs)), update_prefs=AsyncMock())
-        bidder = Mock(remote_password=Mock(return_value=None), site_limit_until=Mock(return_value=0),
+        bidder = Mock(remote_busy=Mock(return_value=False), site_limit_until=Mock(return_value=0),
                       sent_today=Mock(return_value=0), signed_in=Mock(return_value=True))
         notifier = NotifierLoop(AsyncMock(), store, Mock(), SimpleNamespace(telegram_chat_id="1"),
                                 bid_generator=Mock(store=Mock()), user_id=AI_OWNER_ID, bidder=bidder)

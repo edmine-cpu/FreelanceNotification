@@ -297,14 +297,14 @@ async def _check_flow(callback: CallbackQuery, section: str, value: str, **deps)
     user_id = callback.from_user.id
     chat_id = callback.message.chat.id if callback.message else user_id
     bidder, settings = deps["bidder"], deps["settings"]
-    if bid_queue.busy(user_id):
-        await callback.answer(formatting.REMOTE_BUSY, show_alert=True)
-        return
     if section == "remote" and value == "close":
         await bidder.close_remote()
         await callback.answer()
         await edit(callback, formatting.REMOTE_CLOSED,
                    keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
+        return
+    if bid_queue.busy(user_id):
+        await callback.answer(formatting.REMOTE_BUSY, show_alert=True)
         return
     if section == "remote" and value != "done":
         if not settings.fh_remote_url:
@@ -317,9 +317,9 @@ async def _check_flow(callback: CallbackQuery, section: str, value: str, **deps)
             await callback.message.answer(f"⚠️ {exc}")
         return
     await callback.answer(formatting.RESUME_STARTED)
-    if section == "remote":
-        # "Done": the link is no longer needed.
-        await edit(callback, formatting.RESUME_STARTED, None)
+    if section == "remote" and (password := bidder.remote_password()):
+        link = bid_queue.remote_link(settings.fh_remote_url, password)
+        await edit(callback, formatting.REMOTE_WATCHING, keyboards.remote_screen_keyboard(link))
     bid_queue.start(bid_queue.resume(callback.bot, chat_id, user_id=user_id, **deps))
 
 

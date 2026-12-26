@@ -6,7 +6,7 @@ Only one browser runs at a time, because Chromium locks its profile.
 
 When Freelancehunt shows the Cloudflare check, the owner passes it on the same
 profile through a "remote screen": Chromium on a virtual screen, shared over
-noVNC behind a one-time password (open_remote). No bid is sent while it is open.
+noVNC behind a one-time password (open_remote). The owner can keep watching after handing control back.
 """
 
 import asyncio
@@ -219,6 +219,7 @@ class _Remote:
     password: str
     helpers: list[asyncio.subprocess.Process]
     prefill: "CDPSession | None"
+    observing: bool = False
 
 
 @dataclass
@@ -259,6 +260,7 @@ class BrowserBidder:
         self._daily_limit = daily_limit
         self._display = display
         self._lock = asyncio.Lock()
+        self._screen_lock = asyncio.Lock()
         # Today's count of sent bids; kept next to the profile so a restart
         # does not reset the daily limit.
         self._counter = self._profile.parent / f"{self._profile.name}.sent.json"
@@ -342,7 +344,7 @@ class BrowserBidder:
             day = time.strftime("%Y-%m-%d")
             if dry_run_screenshot is None and self._sent.get(day, 0) >= limit:
                 raise BidSubmitError("limit", f"Достигнут дневной лимит автооткликов ({limit}).")
-            if self._remote is not None:
+            if self.remote_busy():
                 raise BidSubmitError("session", _REMOTE_BUSY)
             if dry_run_screenshot is None and time.time() < self._site_until:
                 raise BidSubmitError("site_limit", self._site_message, self._site_until)
@@ -363,7 +365,7 @@ class BrowserBidder:
         """Open a signed-in page; empty when it opens without a check or a
         sign-in, otherwise what stood in the way."""
         async with self._lock:
-            if self._remote is not None:
+            if self.remote_busy():
                 return "браузер для проверки ещё открыт."
             if not self.signed_in():
                 return "Браузер ещё не вошёл в Freelancehunt."
@@ -379,9 +381,25 @@ class BrowserBidder:
         """The open remote screen's password, None when it is closed."""
         return self._remote.password if self._remote is not None else None
 
+    def remote_busy(self) -> bool:
+        return self._remote is not None and not self._remote.observing
+
+    async def resume_remote(self) -> bool:
+        """Hand control back to the bot without touching the live VNC connection."""
+        async with self._lock, self._screen_lock:
+            remote = self._remote
+            if remote is None or remote.observing:
+                return False
+            if remote.prefill is not None:
+                with contextlib.suppress(Exception):
+                    await remote.prefill.detach()
+                remote.prefill = None
+            remote.observing = True
+            return True
+
     async def open_remote(self, bids: list[dict] | None = None) -> str:
-        """Share the existing window temporarily. Only the owner can use it during the visit."""
-        async with self._lock:
+        """Share the existing window temporarily. Initially pause the bot for manual interaction."""
+        async with self._lock, self._screen_lock:
             if self._remote is not None:
                 return self._remote.password
             password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
@@ -429,10 +447,10 @@ class BrowserBidder:
             with contextlib.suppress(Exception):
                 await remote.prefill.detach()
 
-    async def close_remote(self) -> bool:
-        """Revoke remote access and return the same tab to the bot."""
-        async with self._lock:
-            if self._remote is None:
+    async def close_remote(self, *, password: str | None = None) -> bool:
+        """Revoke a link, ignoring stale timers from a previous visit."""
+        async with self._screen_lock:
+            if self._remote is None or (password is not None and password != self._remote.password):
                 return False
             await self._disconnect(self._remote)
             self._remote = None

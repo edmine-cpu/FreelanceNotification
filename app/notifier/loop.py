@@ -423,7 +423,7 @@ class NotifierLoop:
         if bidder is None or self._user_id is None or bid_queue.busy(self._user_id):
             return
         await bid_queue.archive_expired(self._store, self._source)
-        if bid_queue.picking(self._user_id) or bidder.remote_password() is not None:
+        if bid_queue.picking(self._user_id) or bidder.remote_busy():
             return
         prefs = await self._store.prefs()
         blocked = bool(prefs.get("autopilot_blocked"))

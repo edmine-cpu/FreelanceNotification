@@ -66,7 +66,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         return [{"id": pid, "v": f"v{pid}", "msg": 100 + n, "at": 2_000_000_000} for n, pid in enumerate(ids)]
 
     async def test_passed_check_lifts_the_block_and_sends_the_queue(self):
-        bidder = Mock(close_remote=AsyncMock(return_value=True), check_session=AsyncMock(return_value=""),
+        bidder = Mock(resume_remote=AsyncMock(return_value=True), check_session=AsyncMock(return_value=""),
                       submit=AsyncMock())
         text = await self.resume({"autopilot_blocked": "session", "autopilot_queue": self.queue("1", "gone", "2")},
                                  bidder)
@@ -82,7 +82,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edited, [100, 102])
 
     async def test_check_not_passed_keeps_the_block_and_the_queue(self):
-        bidder = Mock(close_remote=AsyncMock(return_value=True),
+        bidder = Mock(resume_remote=AsyncMock(return_value=True),
                       check_session=AsyncMock(return_value="Freelancehunt показал проверку Cloudflare."),
                       submit=AsyncMock())
         text = await self.resume({"autopilot_blocked": "session", "autopilot_queue": self.queue("1")}, bidder)
@@ -92,7 +92,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Не удалось подтвердить вход", text)
 
     async def test_check_again_midway_keeps_the_rest(self):
-        bidder = Mock(close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
+        bidder = Mock(resume_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
                       submit=AsyncMock(side_effect=[None, BidSubmitError("session", "Снова проверка.")]))
         text = await self.resume({"autopilot_blocked": "session", "autopilot_queue": self.queue("1", "2", "3")},
                                  bidder)
@@ -101,7 +101,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("успел отправить: 1", text)
 
     async def test_a_limit_keeps_the_rest_for_later(self):
-        bidder = Mock(close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
+        bidder = Mock(resume_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
                       submit=AsyncMock(side_effect=[None, BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)]))
         text = await self.resume({"autopilot_queue": self.queue("1", "2", "3")}, bidder)
         self.assertEqual([i["id"] for i in self.store.data["autopilot_queue"]], ["2", "3"])
@@ -322,7 +322,7 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             (profile / "Default").mkdir(parents=True)
             (profile / "Default" / "Cookies").write_text("x")
             bidder = BrowserBidder(profile)
-            bidder._remote = Mock(password="Ab12Cd34")
+            bidder._remote = Mock(password="Ab12Cd34", observing=False)
             order = BidOrder(URL.format(1), "Здравствуйте. Сделаю бота за неделю.", Decimal("300"), "USD", 4)
             with patch.object(BrowserBidder, "_run", AsyncMock()) as run:
                 with self.assertRaises(BidSubmitError) as caught:
@@ -361,9 +361,36 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             await bidder.shutdown()
             resources.aclose.assert_awaited_once()
 
+    async def test_resume_keeps_access_and_expiry_does_not_send_twice(self):
+        from app.browser.freelancehunt import _Remote
+        with TemporaryDirectory() as tmp:
+            bidder = BrowserBidder(Path(tmp))
+            (Path(tmp) / "Default").mkdir()
+            (Path(tmp) / "Default" / "Cookies").touch()
+            prefill = AsyncMock()
+            bidder._remote = _Remote("password", [Mock(), Mock()], prefill)
+            with patch("app.browser.freelancehunt._stop", new_callable=AsyncMock) as stop:
+                self.assertTrue(await bidder.resume_remote())
+                prefill.detach.assert_awaited_once()
+                self.assertFalse(bidder.remote_busy())
+                self.assertEqual(bidder.remote_password(), "password")
+                with patch.object(bidder, "_browse", new_callable=AsyncMock) as browse:
+                    self.assertEqual(await bidder.check_session(), "")
+                    browse.assert_awaited_once()
+                self.assertFalse(await bidder.close_remote(password="stale"))
+                stop.assert_not_awaited()
+                with patch.object(bid_queue, "REMOTE_MINUTES", 0), patch.object(bid_queue, "resume") as resume:
+                    async with bidder._lock:
+                        await asyncio.wait_for(bid_queue._close_on_time(AsyncMock(), 7, "password", 55,
+                                                                       bidder=bidder), 2)
+                    resume.assert_not_awaited()
+                self.assertIsNone(bidder.remote_password())
+                self.assertEqual(stop.await_count, 2)
+
     async def test_dead_link_is_removed_when_the_browser_closes_on_time(self):
         bot = Mock(edit_message_text=AsyncMock())
-        bidder = Mock(remote_password=Mock(return_value="Ab12Cd34"))
+        bidder = Mock(remote_busy=Mock(return_value=True),
+                      close_remote=AsyncMock(side_effect=lambda password: password == "Ab12Cd34"))
         with patch.object(bid_queue, "REMOTE_MINUTES", 0), patch.object(bid_queue, "resume", AsyncMock()) as resume:
             await bid_queue._close_on_time(bot, 7, "Ab12Cd34", 55, bidder=bidder)
             self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 55)
@@ -384,7 +411,7 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
                         mark_bid_sent=Mock(side_effect=lambda user, pid: marked.add(pid)))
         source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid in on_site),
                       fetch_project=AsyncMock(return_value=None))
-        bidder = Mock(open_remote=AsyncMock(return_value="Ab12Cd34"), close_remote=AsyncMock(return_value=True),
+        bidder = Mock(open_remote=AsyncMock(return_value="Ab12Cd34"), resume_remote=AsyncMock(return_value=True),
                       check_session=AsyncMock(return_value="Freelancehunt показал проверку Cloudflare."))
         settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv")
         deps = dict(user_id=AI_OWNER_ID, store=store, settings=settings, bidder=bidder, ai_store=ai_store,
@@ -411,7 +438,7 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             {"id": pid, "v": f"v{pid}", "msg": 100, "at": 0} for pid in ("1", "2")]})
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)), bid_sent=Mock(return_value=False))
         source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid == "1"))
-        bidder = Mock(close_remote=AsyncMock(return_value=True), check_session=AsyncMock(), submit=AsyncMock())
+        bidder = Mock(resume_remote=AsyncMock(return_value=True), check_session=AsyncMock(), submit=AsyncMock())
         settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv")
         bot = AsyncMock()
         await bid_queue.resume(bot, 7, user_id=AI_OWNER_ID, store=store, settings=settings, bidder=bidder,

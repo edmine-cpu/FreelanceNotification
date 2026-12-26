@@ -269,24 +269,27 @@ async def _settle(bot, chat_id, *, user_id: int, store, settings, ai_store, sour
 
 async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -> None:
     await asyncio.sleep(REMOTE_MINUTES * 60)
-    if deps["bidder"].remote_password() == password:
+    bidder = deps["bidder"]
+    was_busy = bidder.remote_busy()
+    if await bidder.close_remote(password=password):
         # Remote access expires: do not leave its button in the chat.
         try:
             await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=formatting.REMOTE_EXPIRED)
         except Exception:
             log.warning("could not remove the closed browser's link in %s", chat_id)
-        await resume(bot, chat_id, timed_out=True, **deps)
+        if was_busy:
+            await resume(bot, chat_id, timed_out=True, **deps)
 
 
 async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None,
                  timed_out: bool = False, selected=None) -> None:
-    """After the check: disconnect the remote screen, see that Freelancehunt opens,
+    """After the check: leave the screen connected, see that Freelancehunt opens,
     lift the block and send the queue."""
     if user_id in _RUNNING:
         return
     _RUNNING.add(user_id)
     try:
-        visited = await bidder.close_remote()
+        visited = timed_out or await bidder.resume_remote()
         placed = await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings,
                                ai_store=ai_store, source=source)
         if visited and placed:
