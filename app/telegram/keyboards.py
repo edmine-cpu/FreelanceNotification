@@ -2,7 +2,7 @@
 none except the mark of the current choice. Old messages in chats keep their
 buttons, so callback formats listed under "Kept formats" never change."""
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from app import autopilot
 from app.projects import Category, Project
@@ -161,8 +161,15 @@ def _queue_button(queued: int | None = None) -> InlineKeyboardButton:
     return _button("⏳ Очередь" + (f" · {queued}" if queued else ""), CALLBACK_QUEUE)
 
 
+def _watch_row(base_url: str) -> list[InlineKeyboardButton]:
+    if not base_url.startswith("https://"):
+        return []
+    return [InlineKeyboardButton(text="👁 Наблюдать за автопилотом",
+                                 web_app=WebAppInfo(url=base_url.rstrip("/") + "/watch"))]
+
+
 def main_keyboard(*, owner: bool, active: bool, todo: int | None = None,
-                  queued: int | None = None) -> InlineKeyboardMarkup:
+                  queued: int | None = None, watch_url: str = "") -> InlineKeyboardMarkup:
     pause = _button("⏸ Пауза", CALLBACK_PAUSE) if active else _button("▶️ Возобновить", CALLBACK_RESUME)
     projects = _button("📋 Проекты", list_callback(LIST_FILTER_ALL, 0))
     categories = _button("📂 Категории", CALLBACK_CATEGORIES)
@@ -173,6 +180,7 @@ def main_keyboard(*, owner: bool, active: bool, todo: int | None = None,
         [_button(todo_text, f"{CALLBACK_TODO_PREFIX}0"), _queue_button(queued)],
         [projects, _button("✍️ Отклики", CALLBACK_BIDS)],
         [_button("⚡ Автопилот", CALLBACK_AUTOPILOT), categories],
+        _watch_row(watch_url),
         [_button("👤 Профиль", CALLBACK_PROFILE), pause],
         _site_links(),
     )
@@ -471,10 +479,11 @@ def _choice(text: str, data: str, selected: bool) -> InlineKeyboardButton:
     return _button(("✅ " if selected else "") + text, data)
 
 
-def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None) -> InlineKeyboardMarkup:
+def autopilot_keyboard(pilot: autopilot.Autopilot, *, now: float | None = None, watch_url: str = "") -> InlineKeyboardMarkup:
     mode = pilot.effective_mode
     rows = [
-        [_choice("Авто: отправляю сам", "ap:mode:auto", mode == autopilot.MODE_AUTO)] if pilot.can_submit else [],
+        _watch_row(watch_url) if pilot.can_submit else [],
+        [_choice("Полный автопилот", "ap:mode:auto", mode == autopilot.MODE_AUTO)] if pilot.can_submit else [],
         [_choice("Браузер: заполняю, отправляешь ты", "ap:mode:browser", mode == autopilot.MODE_BROWSER)]
         if pilot.can_submit else [],
         [_choice("Черновики: отправляешь ты", "ap:mode:draft", mode == autopilot.MODE_DRAFT)],

@@ -1,11 +1,11 @@
-"""Place a bid on Freelancehunt with the signed-in Chromium profile on the VPS.
+"""Place a bid on Freelancehunt with the signed-in Google Chrome profile on the VPS.
 
 The profile is created by hand once (see browser/login). The browser runs with
 a window on a virtual screen: Freelancehunt's Cloudflare rejects headless mode.
-Only one browser runs at a time, because Chromium locks its profile.
+Only one browser runs at a time, because Chrome locks its profile.
 
 When Freelancehunt shows the Cloudflare check, the owner passes it on the same
-profile through a "remote screen": Chromium on a virtual screen, shared over
+profile through a "remote screen": Chrome on a virtual screen, shared over
 noVNC behind a one-time password (open_remote). The owner can keep watching after handing control back.
 """
 
@@ -17,7 +17,6 @@ import os
 import re
 import secrets
 import string
-import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING
@@ -28,6 +27,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.ai.pricing import _STEPS, round_up
+from app.browser.chrome import launch
 from app.browser.prefill import prefill_script
 from app.projects.age import MAX_AGE, can_bid
 
@@ -224,7 +224,6 @@ class _Remote:
 
 @dataclass
 class _Session:
-    chrome: asyncio.subprocess.Process
     display: asyncio.subprocess.Process
     page: "Page"
     resources: contextlib.AsyncExitStack
@@ -236,7 +235,7 @@ async def _spawn(*args: str, env: dict | None = None) -> asyncio.subprocess.Proc
 
 
 async def _stop(proc: asyncio.subprocess.Process, grace: float) -> None:
-    """SIGTERM first: Chromium then saves the cookies of the passed check."""
+    """SIGTERM first: Chrome then saves the cookies of the passed check."""
     if proc.returncode is not None:
         return
     with contextlib.suppress(ProcessLookupError):
@@ -267,6 +266,8 @@ class BrowserBidder:
         self._sent: dict[str, int] = self._load_sent()
         self._remote: _Remote | None = None
         self._session: _Session | None = None
+        self._watch_until = 0.0
+        self._capture_lock = asyncio.Lock()
         # Freelancehunt's own daily cap: no browser start until it lifts.
         self._site_file = self._profile.parent / f"{self._profile.name}.limit.json"
         self._site_until, self._site_message = self._load_site_limit()
@@ -464,19 +465,19 @@ class BrowserBidder:
                 await self._session.resources.aclose()
                 self._session = None
 
-    async def _start_chrome(self, display: str, url: str, *args: str) -> tuple[asyncio.subprocess.Process, str]:
-        # Keep DISPLAY local to Chrome. The driver reports its address only once the window is ready.
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "app.browser.chrome", str(self._profile), url, *args,
-            env={**os.environ, "DISPLAY": display}, stdout=asyncio.subprocess.PIPE)
-        try:
-            address = (await asyncio.wait_for(proc.stdout.readline(), 45)).decode().strip()
-            if not address.startswith("127.0.0.1:"):
-                raise RuntimeError("Chrome did not start")
-            return proc, f"http://{address}"
-        except BaseException:
-            await _stop(proc, 5)
-            raise
+    async def watch_frame(self) -> bytes | None:
+        """Observe the running tab without opening a page, taking control or blocking submissions."""
+        from playwright.async_api import Error as PlaywrightError
+
+        self._watch_until = time.monotonic() + 3
+        session = self._session
+        if session is None or session.page.is_closed() or self._capture_lock.locked():
+            return None
+        async with self._capture_lock:
+            try:
+                return await session.page.screenshot(type="jpeg", quality=72, timeout=2500)
+            except PlaywrightError:
+                return None  # The tab may be navigating between projects.
 
     async def _page(self) -> "Page":
         """One private display, Chrome process and tab for all work under self._lock."""
@@ -484,8 +485,7 @@ class BrowserBidder:
 
         current = self._session
         if current:
-            if (current.chrome.returncode is None and current.display.returncode is None
-                    and not current.page.is_closed() and current.page.context.browser.is_connected()):
+            if current.display.returncode is None and not current.page.is_closed():
                 return current.page
             self._session = None
             await current.resources.aclose()
@@ -496,21 +496,16 @@ class BrowserBidder:
             await asyncio.sleep(1)
             if display.returncode is not None:
                 raise RuntimeError("private virtual display did not start")
-            chrome, endpoint = await self._start_chrome(self._display, "about:blank", "--lang=ru-RU")
-            stack.push_async_callback(_stop, chrome, 15)
             playwright = await stack.enter_async_context(async_playwright())
-            browser = await playwright.chromium.connect_over_cdp(endpoint)
-            context = browser.contexts[0]
+            context = await launch(playwright, self._profile, self._display)
+            stack.push_async_callback(context.close)
             page = context.pages[0] if context.pages else await context.new_page()
-            session = await context.new_cdp_session(page)
-            await session.send("Emulation.setTimezoneOverride", {"timezoneId": "Europe/Kyiv"})
-            await session.send("Emulation.setLocaleOverride", {"locale": "ru-RU"})
             page.set_default_timeout(30_000)
-            self._session = _Session(chrome, display, page, stack.pop_all())
+            self._session = _Session(display, page, stack.pop_all())
             return page
 
     def _clear_stale_lock(self) -> None:
-        # The previous Chromium ran in another container (the sign-in helper or
+        # The previous Chrome ran in another container (the sign-in helper or
         # an older bot), so its lock is stale; this process holds self._lock.
         for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
             (self._profile / name).unlink(missing_ok=True)
@@ -589,6 +584,9 @@ class BrowserBidder:
         await form.locator("textarea[name=comment]").fill(order.comment)
         await form.locator("input[name=amount]").fill(_plain(amount))
         await form.locator("input[name=days_to_deliver]").fill(str(order.days))
+        if time.monotonic() < self._watch_until:
+            # Leave the filled form on screen for at least one viewer refresh.
+            await asyncio.sleep(1.2)
         # The site may clear or reject a field: never press "send" on an empty one.
         for selector in ("textarea[name=comment]", "input[name=amount]", "input[name=days_to_deliver]"):
             if not (await form.locator(selector).input_value()).strip():

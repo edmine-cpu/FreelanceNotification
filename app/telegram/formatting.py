@@ -633,7 +633,7 @@ def format_category_rename(name: str, error: str = "") -> str:
 
 # --- Autopilot ---
 
-MODE_NAMES = {autopilot.MODE_AUTO: "Авто", autopilot.MODE_BROWSER: "Браузер",
+MODE_NAMES = {autopilot.MODE_AUTO: "Полный автопилот", autopilot.MODE_BROWSER: "Браузер",
               autopilot.MODE_DRAFT: "Черновики", autopilot.MODE_OFF: "Выключен"}
 MAYBE_NAMES = {autopilot.MAYBE_NOTIFY: "только уведомляю", autopilot.MAYBE_DRAFT: "готовлю черновик",
                autopilot.MAYBE_SKIP: "не присылаю"}
@@ -655,9 +655,13 @@ def format_autopilot(pilot: autopilot.Autopilot, skill_ids: list[int], *, sent_t
     now = time.time() if now is None else now
     lines = [
         "⚡ <b>Автопилот</b>",
-        ("Готовлю отклики на подходящие проекты и вписываю их в форму. Ты открываешь браузер и отправляешь. "
-         if pilot.owner_sends else "Готовлю и отправляю отклики на подходящие проекты сам. ")
-        + "Текст и цену считает ИИ по твоему профилю.",
+        {
+            autopilot.MODE_AUTO: "Сам готовлю отклик, заполняю текст, сумму и срок и отправляю ставку. "
+                                 "Если сайт попросит проверку, остановлю отправку и сообщу тебе.",
+            autopilot.MODE_BROWSER: "Заполняю форму, ты проверяешь её и отправляешь ставку.",
+            autopilot.MODE_DRAFT: "Готовлю текст, цену и срок. Ты решаешь, что отправить.",
+            autopilot.MODE_OFF: "Только уведомляю о новых проектах.",
+        }[pilot.effective_mode],
     ]
     if pilot.effective_mode != autopilot.MODE_OFF and pilot.paused(now):
         left = "" if pilot.pause_until == autopilot.PAUSE_FOREVER else f", ещё {duration(pilot.pause_until - now)}"
@@ -680,8 +684,8 @@ def format_autopilot(pilot: autopilot.Autopilot, skill_ids: list[int], *, sent_t
 
 def format_autopilot_confirm(pilot: autopilot.Autopilot, skill_ids: list[int]) -> str:
     return (
-        "⚡ <b>Включить режим «Авто»?</b>\n"
-        "Я буду сам отправлять отклики от твоего имени на проекты, которые посчитал подходящими.\n\n"
+        "⚡ <b>Включить полный автопилот?</b>\n"
+        "Для подходящих проектов не старше 72 часов я сам подготовлю текст, заполню сумму и срок и отправлю ставку от твоего имени.\n\n"
         f"Лимит: до {pilot.daily_limit} в день\n"
         f"Категории: {autopilot_categories_name(pilot, skill_ids)}\n"
         f"Бюджет: {budget_name(pilot)}\n\n"

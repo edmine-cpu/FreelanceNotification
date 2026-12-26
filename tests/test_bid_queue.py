@@ -343,7 +343,7 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bidder.signed_in())
             page = Mock(is_closed=Mock(return_value=False))
             resources = AsyncMock()
-            bidder._session = _Session(Mock(returncode=None), Mock(returncode=None), page, resources)
+            bidder._session = _Session(Mock(returncode=None), page, resources)
             helpers = [Mock(), Mock()]
             prefill = AsyncMock()
             bidder._remote = _Remote("password", helpers, prefill)

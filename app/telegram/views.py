@@ -35,7 +35,8 @@ def main_view(settings: Settings, *, active: bool = True, pause_until: float | N
         updated=updated, tz=settings.ai_cost_timezone,
     )
     return text, keyboards.main_keyboard(owner=owner, active=active, todo=todo,
-                                         queued=pilot.queued if owner and pilot is not None else None)
+                                         queued=pilot.queued if owner and pilot is not None else None,
+                                         watch_url=settings.fh_remote_url if owner and pilot and pilot.can_submit else "")
 
 
 def start_view(settings: Settings) -> View:
@@ -213,7 +214,7 @@ def autopilot_view(pilot: autopilot.Autopilot, settings: Settings, *, sent_today
                    signed_in: bool | None) -> View:
     skill_ids = [category.skill_id for category in settings.categories]
     return (formatting.format_autopilot(pilot, skill_ids, sent_today=sent_today, signed_in=signed_in),
-            keyboards.autopilot_keyboard(pilot))
+            keyboards.autopilot_keyboard(pilot, watch_url=settings.fh_remote_url))
 
 
 def limit_presets(settings: Settings, pilot: autopilot.Autopilot) -> tuple[int, ...]:

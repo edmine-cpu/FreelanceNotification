@@ -11,6 +11,7 @@ from app.ai.cases import ensure_cases_json
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.prompt_store import upgrade_stock_prompts
 from app.browser import BrowserBidder
+from app.browser.watch import serve_watch
 from app.notifier.outcomes import OutcomeTracker
 from app.notifier.public import PublicNotifier
 from app.rates import RatesProvider
@@ -82,8 +83,11 @@ async def run(settings: Settings) -> None:
         return generators[user.user_id]
 
     bidder = None
+    viewer = None
     if settings.fh_auto_submit and settings.ai_active:
         bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit)
+        if settings.fh_remote_url:
+            viewer = await serve_watch(bidder, bot.token)
         log.info("auto submit on: profile %s, signed in=%s", settings.fh_browser_profile, bidder.signed_in())
     dispatcher = build_dispatcher(settings, registry, generator_for, source, ai_store=ai_store, bidder=bidder,
                                   screener=screener)
@@ -140,6 +144,8 @@ async def run(settings: Settings) -> None:
     for task in pending:
         task.cancel()
     await asyncio.gather(*pending, return_exceptions=True)
+    if viewer is not None:
+        await viewer.cleanup()
     if bidder is not None:
         await bidder.shutdown()
     await http.aclose()

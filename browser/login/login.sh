@@ -1,6 +1,6 @@
 #!/bin/sh
-# Start a virtual screen, share it over noVNC on :6080 and open Chromium with
-# the persistent profile in /profile using the same driver as the bot.
+# Start a virtual screen, share it over noVNC on :6080 and open Google Chrome Stable with
+# the persistent profile in /profile using the same browser as the bot.
 set -e
 
 export DISPLAY=:99
@@ -11,4 +11,6 @@ websockify --web /usr/share/novnc 0.0.0.0:6080 localhost:5900 >/dev/null 2>&1 &
 
 rm -f /profile/SingletonLock /profile/SingletonSocket /profile/SingletonCookie
 
-exec python -m app.browser.chrome /profile "${START_URL:-https://freelancehunt.com/}"
+exec google-chrome-stable --no-sandbox --user-data-dir=/profile --password-store=basic \
+    --no-first-run --no-default-browser-check --window-position=0,0 --window-size=1280,900 \
+    "${START_URL:-https://freelancehunt.com/}"

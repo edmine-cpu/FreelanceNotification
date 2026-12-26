@@ -16,6 +16,8 @@ services:
     # noVNC of the remote screen; only nginx on the same server reaches it.
     ports:
       - "127.0.0.1:6080:6080"
+      # Telegram owner-only viewer. No input or VNC routes.
+      - "127.0.0.1:6081:6081"
     volumes:
       - ./data:/data
     logging:

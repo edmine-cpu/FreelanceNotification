@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Автопилот · Наблюдение</title>
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e151f;color:#f0f5fa;font:15px/1.45 system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:16px 12px}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px}
+h1{font-size:19px;margin:0}
+section{display:grid;grid-template-columns:100%;align-items:center;min-height:180px;max-height:72dvh;background:#192535;border:1px solid #2e4056;border-radius:10px;overflow:hidden}
+img{width:100%;display:block;cursor:zoom-in}
+section.zoom{overflow:auto;overscroll-behavior:contain}
+section.zoom img{width:max(100%, 1280px);height:auto;cursor:zoom-out}
+button{color:#d8eaff;background:#223750;border:1px solid #3c5976;border-radius:9px;font:inherit;padding:9px 14px;margin-top:12px}
+button:active{background:#304b69}
+[hidden]{display:none}
+p{margin:18px;text-align:center;color:#c0ccda}
+footer{margin-top:12px;color:#acbdd2;font-size:13px}
+#state{color:#7fd2ff;font-size:12px}
+#state.live{color:#75e3b8}
+@media (orientation:landscape) and (max-height:520px){
+  header,footer,button{display:none}main{padding:0}section{border:0;max-height:100dvh}img{height:100dvh;object-fit:contain}
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Автопилот</h1><span id="state">Подключение…</span></header>
+<section><p id="notice">Проверяю доступ к экрану…</p><img id="frame" hidden alt="Текущая вкладка Chrome"></section>
+<button id="zoom" hidden type="button" aria-pressed="false">Увеличить</button>
+<footer>Только просмотр. Чтобы пройти проверку на сайте, вернись в бот и нажми «Открыть браузер».</footer>
+</main>
+<script>
+const app = window.Telegram?.WebApp;
+const frame = document.getElementById('frame');
+const notice = document.getElementById('notice');
+const state = document.getElementById('state');
+const zoom = document.getElementById('zoom');
+function changeZoom() {
+  const panel = frame.parentElement;
+  const enlarged = panel.classList.toggle('zoom');
+  zoom.textContent = enlarged ? 'Весь экран' : 'Увеличить';
+  zoom.setAttribute('aria-pressed', String(enlarged));
+  if (!enlarged) panel.scrollTo(0, 0);
+}
+zoom.onclick = changeZoom;
+frame.onclick = changeZoom;
+app?.ready();
+app?.expand();
+function message(label, text) {
+  state.className = '';
+  state.textContent = label;
+  notice.textContent = text;
+  notice.hidden = false;
+  zoom.hidden = frame.hidden = true;
+}
+async function refresh() {
+  let delay = 1500;
+  if (!document.hidden) {
+    try {
+      const r = await fetch('/watch/frame', {
+        method:'POST', body:app.initData, cache:'no-store', signal:AbortSignal.timeout(7000)
+      });
+      if (r.status === 403) {
+        message('Доступ закрыт', 'Открой наблюдение заново из меню владельца в Telegram.');
+        return;
+      }
+      if (r.status === 204) {
+        message('Ожидание', 'Когда бот откроет проект, здесь появится вкладка Chrome.');
+      } else {
+        if (!r.ok) throw new Error();
+        const previous = frame.src;
+        frame.src = URL.createObjectURL(await r.blob());
+        if (previous) URL.revokeObjectURL(previous);
+        zoom.hidden = frame.hidden = false;
+        notice.hidden = true;
+        state.className = 'live';
+        state.textContent = '● В эфире · ' + new Date().toLocaleTimeString('ru-RU');
+        delay = 450;
+      }
+    } catch {
+      message('Нет связи', 'Восстанавливаю подключение…');
+    }
+  }
+  setTimeout(refresh, delay);
+}
+if (app?.initData) refresh();
+else message('Доступ закрыт', 'Открой наблюдение из личного чата с ботом в Telegram.');
+</script>
+</body>
+</html>

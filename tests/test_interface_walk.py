@@ -140,7 +140,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(row), 5, where)
                 for button in row:
                     self.assertTrue(button.text.strip(), where)
-                    self.assertTrue(button.callback_data or button.url, where)
+                    self.assertTrue(button.callback_data or button.url or button.web_app, where)
                     self.assertLessEqual(len((button.callback_data or "").encode()), 64, where)
 
     async def walk(self, uid, steps):
