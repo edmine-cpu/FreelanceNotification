@@ -332,6 +332,22 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bidder.remote_password(), "Ab12Cd34")
             self.assertEqual(await bidder.check_session(), "браузер для проверки ещё открыт.")
 
+    def test_chrome_network_cookie_store_survives_profile_renewal(self):
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "freelancehunt"
+            cookies = profile / "Default" / "Network" / "Cookies"
+            cookies.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(cookies)) as db:
+                db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)")
+                db.execute("INSERT INTO cookies VALUES ('.freelancehunt.com', 'login')")
+                db.commit()
+            bidder = BrowserBidder(profile)
+            self.assertTrue(bidder.signed_in())
+            bidder._renew_profile()
+            self.assertTrue(cookies.exists())
+            with closing(sqlite3.connect(cookies)) as db:
+                self.assertEqual(db.execute("SELECT name FROM cookies").fetchall(), [("login",)])
+
     def test_renewed_profile_keeps_the_sign_in_and_drops_cloudflare_cookies(self):
         with TemporaryDirectory() as tmp:
             profile = Path(tmp) / "freelancehunt"

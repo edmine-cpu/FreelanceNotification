@@ -19,6 +19,7 @@ import secrets
 import shutil
 import sqlite3
 import string
+import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator
@@ -256,8 +257,14 @@ class BrowserBidder:
         self._site_file = self._profile.parent / f"{self._profile.name}.limit.json"
         self._site_until, self._site_message = self._load_site_limit()
 
+    def _cookies_path(self) -> Path:
+        # Chrome builds may keep the same cookie database under Default/Network.
+        default = self._profile / "Default"
+        network = default / "Network" / "Cookies"
+        return network if network.exists() else default / "Cookies"
+
     def signed_in(self) -> bool:
-        return (self._profile / "Default" / "Cookies").exists()
+        return self._cookies_path().exists()
 
     @property
     def daily_limit(self) -> int:
@@ -395,13 +402,8 @@ class BrowserBidder:
                     extension = Path(tempfile.mkdtemp(prefix="bids-"))
                     write_extension(extension, bids)
                     helper_args = [f"--disable-extensions-except={extension}", f"--load-extension={extension}"]
-                chrome = await _spawn(
-                    await self._chrome_path(), "--no-sandbox", f"--user-data-dir={self._profile}",
-                    "--password-store=basic", "--disable-dev-shm-usage", "--no-first-run",
-                    "--no-default-browser-check", "--window-position=0,0", "--window-size=1280,900", *helper_args,
-                    bids[0]["url"] if bids else CHECK_URL,
-                    env={**os.environ, "DISPLAY": _REMOTE_DISPLAY})
-                await asyncio.sleep(2)
+                chrome, _ = await self._start_chrome(
+                    _REMOTE_DISPLAY, bids[0]["url"] if bids else CHECK_URL, *helper_args)
                 if any(proc.returncode is not None for proc in [chrome, *helpers]):
                     raise RuntimeError("a remote screen process exited at start")
             except Exception:
@@ -431,11 +433,19 @@ class BrowserBidder:
             log.info("remote screen closed")
             return True
 
-    async def _chrome_path(self) -> str:
-        from playwright.async_api import async_playwright
-
-        async with async_playwright() as playwright:
-            return playwright.chromium.executable_path
+    async def _start_chrome(self, display: str, url: str, *args: str) -> tuple[asyncio.subprocess.Process, str]:
+        # Keep DISPLAY local to Chrome. The driver reports its address only once the window is ready.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "app.browser.chrome", str(self._profile), url, *args,
+            env={**os.environ, "DISPLAY": display}, stdout=asyncio.subprocess.PIPE)
+        try:
+            address = (await asyncio.wait_for(proc.stdout.readline(), 45)).decode().strip()
+            if not address.startswith("127.0.0.1:"):
+                raise RuntimeError("Chrome did not start")
+            return proc, f"http://{address}"
+        except BaseException:
+            await _stop(proc, 5)
+            raise
 
     @contextlib.asynccontextmanager
     async def _virtual_display(self) -> AsyncIterator[str]:
@@ -459,16 +469,17 @@ class BrowserBidder:
         every pass; in a clean one the owner gets through. Cloudflare's own cookies
         are left out: they are passes of earlier checks. The previous profile is
         kept next to it as <name>.old; when anything fails, it stays in use."""
-        cookies = self._profile / "Default" / "Cookies"
+        cookies = self._cookies_path()
         if not cookies.exists():
             return
         fresh = self._profile.with_name(f"{self._profile.name}.new")
         old = self._profile.with_name(f"{self._profile.name}.old")
         try:
             shutil.rmtree(fresh, ignore_errors=True)
-            (fresh / "Default").mkdir(parents=True)
+            destination = fresh / cookies.relative_to(self._profile)
+            destination.parent.mkdir(parents=True)
             with contextlib.closing(sqlite3.connect(cookies)) as source, \
-                    contextlib.closing(sqlite3.connect(fresh / "Default" / "Cookies")) as target:
+                    contextlib.closing(sqlite3.connect(destination)) as target:
                 source.backup(target)
                 target.execute("DELETE FROM cookies WHERE name IN ('cf_clearance', '_cfuvid', '__cf_bm')"
                                " OR host_key LIKE '%cloudflare.com'")
@@ -497,25 +508,31 @@ class BrowserBidder:
         from playwright.async_api import Error as PlaywrightError, async_playwright
 
         self._clear_stale_lock()
-        async with async_playwright() as playwright:
-            context = await playwright.chromium.launch_persistent_context(
-                str(self._profile), headless=False,
-                args=["--no-sandbox", "--password-store=basic", "--disable-dev-shm-usage"],
-                env={**os.environ, "DISPLAY": display},
-                viewport={"width": 1280, "height": 900}, locale="ru-RU", timezone_id="Europe/Kyiv")
-            page = context.pages[0] if context.pages else await context.new_page()
-            page.set_default_timeout(30_000)
-            try:
-                await work(page)
-            except BidSubmitError:
-                await self._keep_screenshot(page)
-                raise
-            except PlaywrightError as exc:
-                await self._keep_screenshot(page)
-                log.warning("browser failed on %s: %s", url, exc)
-                raise BidSubmitError("failed", "Браузер не смог заполнить форму ставки.") from None
-            finally:
-                await context.close()
+        try:
+            chrome, endpoint = await self._start_chrome(display, "about:blank", "--lang=ru-RU")
+        except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
+            log.warning("Chrome startup failed: %s", exc)
+            raise BidSubmitError("failed", "Не получилось открыть браузер на сервере.") from None
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.connect_over_cdp(endpoint)
+                context = browser.contexts[0]
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.set_viewport_size({"width": 1280, "height": 900})
+                session = await context.new_cdp_session(page)
+                await session.send("Emulation.setTimezoneOverride", {"timezoneId": "Europe/Kyiv"})
+                await session.send("Emulation.setLocaleOverride", {"locale": "ru-RU"})
+                page.set_default_timeout(30_000)
+                try:
+                    await work(page)
+                except (BidSubmitError, PlaywrightError):
+                    await self._keep_screenshot(page)
+                    raise
+        except PlaywrightError as exc:
+            log.warning("browser failed on %s: %s", url, exc)
+            raise BidSubmitError("failed", "Браузер не смог заполнить форму ставки.") from None
+        finally:
+            await _stop(chrome, 20)
 
     async def _keep_screenshot(self, page) -> None:
         with contextlib.suppress(Exception):
