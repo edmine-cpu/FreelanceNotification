@@ -23,6 +23,10 @@ RUN python -m playwright install chrome \
 COPY bot.py .
 COPY app ./app
 
+# Chrome's Linux external-extension directory. Let Chrome verify and update Planet VPN.
+ENV FH_BROWSER_VPN=fr
+COPY browser/planet-vpn.json /usr/share/google-chrome/extensions/hipncndjamdcmphkgngojegjblibadbe.json
+
 RUN mkdir -p /data
 VOLUME ["/data"]
 

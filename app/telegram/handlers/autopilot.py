@@ -1,5 +1,6 @@
 """The owner's autopilot screen: mode, daily limit, categories, budget, pause."""
 
+import asyncio
 import html
 import secrets
 import time
@@ -11,7 +12,7 @@ from aiogram.types import CallbackQuery, Message
 
 from app import autopilot
 from app.config import Settings
-from app.browser import BidSubmitError
+from app.browser import REMOTE_MINUTES, BidSubmitError
 from app.storage import StateStore
 
 from .. import bid_queue, formatting, keyboards, views
@@ -57,6 +58,9 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
     parts = (callback.data or "").split(":")[1:]
     section = parts[0] if parts else ""
     value = parts[1] if len(parts) > 1 else ""
+    if section == "vpn":
+        await _vpn_flow(callback, value, parts[2] if len(parts) == 3 else "", settings, bidder)
+        return
     if section == "queue":
         await _queue_flow(callback, parts[1:], settings=settings, store=store, bidder=bidder,
                           ai_store=ai_store, source=source)
@@ -289,6 +293,54 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
         toast = formatting.QUEUE_SENDING
     await edit(callback, *await queue_screen(settings, store, bidder, ai_store, user_id, source))
     await callback.answer(toast)
+
+
+async def _expire_vpn_screen(callback, bidder, token, password):
+    # Closing the settings screen must never send bids or approve a direct connection.
+    await asyncio.sleep(REMOTE_MINUTES * 60)
+    if await bidder.close_remote(password=password) and bidder.vpn_token == token:
+        await edit(callback, formatting.VPN_NOTICE, keyboards.vpn_keyboard(token))
+
+
+async def _vpn_flow(callback, action, token, settings, bidder):
+    if not token or bidder is None or token != bidder.vpn_token or action not in {"open", "retry", "direct"}:
+        await callback.answer("Этот запрос уже устарел.", show_alert=True)
+        return
+    if action == "open":
+        if not settings.fh_remote_url:
+            await callback.answer(formatting.REMOTE_OFF, show_alert=True)
+            return
+        await callback.answer("Открываю настройки Planet VPN…")
+        try:
+            password = await bidder.open_remote(vpn_token=token)
+        except BidSubmitError as exc:
+            await callback.message.answer(f"⚠️ {exc}")
+            return
+        link = bid_queue.remote_link(settings.fh_remote_url, password)
+        bid_queue.start(_expire_vpn_screen(callback, bidder, token, password))
+        await edit(callback, f"Нажми «Открыть браузер», выбери Францию в Planet VPN и нажми "
+                   f"«Повторить с VPN». Ссылка доступна {REMOTE_MINUTES} мин.\n\n"
+                   "Без VPN сайты увидят IP сервера до перезапуска Chrome.",
+                   keyboards.vpn_keyboard(token, link=link))
+        return
+    direct = action == "direct"
+    await callback.answer("Запускаю Chrome без VPN…" if direct else "Проверяю Planet VPN…")
+    try:
+        if not await bidder.choose_vpn(token, direct=direct):
+            return
+    except BidSubmitError:
+        if bidder.vpn_token:
+            await edit(callback, "Подключение не удалось. Выбери действие в новом сообщении.", None)
+        else:
+            await edit(callback, "Не удалось подключиться. Попробуй снова через /menu.", None)
+        return
+    except Exception:
+        await callback.message.answer("Не удалось запустить Chrome. Повтори попытку.")
+        return
+    bid_queue.connection_restored(callback.from_user.id)
+    text = ("Chrome работает без VPN до следующего запуска. Сайты видят IP сервера." if direct else
+            "✅ Planet VPN подключён. Выбрана Франция.")
+    await edit(callback, text, keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
 
 
 async def _check_flow(callback: CallbackQuery, section: str, value: str, **deps) -> None:

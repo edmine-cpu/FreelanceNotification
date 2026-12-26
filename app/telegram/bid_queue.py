@@ -189,6 +189,11 @@ async def clear(store) -> None:
     await store.update_prefs(**{QUEUE_KEY: None})
 
 
+def connection_restored(user_id: int) -> None:
+    """Let the normal autopilot loop recheck, preserving pause, mode and queue selection."""
+    _RECHECKED[user_id] = 0
+
+
 def recheck_at(user_id: int) -> float | None:
     """When the blocked sign-in is checked on its own next; None before the
     block was first seen by the notifier."""

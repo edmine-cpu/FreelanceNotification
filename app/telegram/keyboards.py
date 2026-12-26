@@ -460,6 +460,16 @@ def browser_report_keyboard(left: int) -> InlineKeyboardMarkup:
     return _markup([_button("📱 Открыть браузер", "ap:remote")] if left else [], [_queue_button(left), _hide()])
 
 
+def vpn_keyboard(token: str, *, remote: bool = True, link: str = "") -> InlineKeyboardMarkup:
+    screen = (InlineKeyboardButton(text="📱 Открыть браузер", url=link) if link else
+              _button("📱 Открыть браузер", f"ap:vpn:open:{token}"))
+    return _markup(
+        [_button("🔄 Повторить с VPN", f"ap:vpn:retry:{token}")],
+        [screen] if remote else [],
+        [_button("Продолжить без VPN", f"ap:vpn:direct:{token}")],
+    )
+
+
 def remote_screen_keyboard(link: str) -> InlineKeyboardMarkup:
     return _markup(
         [InlineKeyboardButton(text="📱 Открыть браузер", url=link)],

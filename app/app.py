@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import signal
 import httpx
 
@@ -10,14 +11,14 @@ from app.ai.store import AIStore
 from app.ai.cases import ensure_cases_json
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.prompt_store import upgrade_stock_prompts
-from app.browser import BrowserBidder
+from app.browser import BidSubmitError, BrowserBidder
 from app.browser.watch import serve_watch
 from app.notifier.outcomes import OutcomeTracker
 from app.notifier.public import PublicNotifier
 from app.rates import RatesProvider
 from app.source import FreelancehuntSource
 from app.storage.users import UserContext, UserRegistry
-from app.telegram import build_bot, build_dispatcher, setup_commands
+from app.telegram import build_bot, build_dispatcher, formatting, keyboards, setup_commands
 from app.telegram.menu_refresh import MenuRefresher
 
 log = logging.getLogger(__name__)
@@ -84,8 +85,14 @@ async def run(settings: Settings) -> None:
 
     bidder = None
     viewer = None
+    warmup = None
     if settings.fh_auto_submit and settings.ai_active:
-        bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit)
+        async def vpn_notice(token: str) -> None:
+            await bot.send_message(chat_id=AI_OWNER_ID, text=formatting.VPN_NOTICE,
+                                   reply_markup=keyboards.vpn_keyboard(token, remote=bool(settings.fh_remote_url)))
+
+        bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit,
+                               vpn_notice=vpn_notice)
         if settings.fh_remote_url:
             viewer = await serve_watch(bidder, bot.token)
         log.info("auto submit on: profile %s, signed in=%s", settings.fh_browser_profile, bidder.signed_in())
@@ -106,6 +113,15 @@ async def run(settings: Settings) -> None:
         dispatcher.start_polling(bot, handle_signals=False),
         name="updates-polling",
     )
+    if bidder is not None and os.getenv("FH_BROWSER_VPN") == "fr":
+        async def prepare():
+            try:
+                await bidder.prepare_browser()
+            except BidSubmitError:
+                pass  # The owner already received the connection choices.
+            except Exception:
+                log.warning("could not warm up the browser")
+        warmup = asyncio.create_task(prepare(), name="browser-vpn")
     notifier_task = asyncio.create_task(notifier.run(stop_event), name="notifier")
     # Best-effort: a failing outcome check never stops the bot.
     tracker_task = asyncio.create_task(
@@ -119,6 +135,9 @@ async def run(settings: Settings) -> None:
         (polling_task, notifier_task, stop_task), return_when=asyncio.FIRST_COMPLETED
     )
     stop_event.set()
+    if warmup is not None:
+        warmup.cancel()
+        await asyncio.gather(warmup, return_exceptions=True)
     log.info("shutdown requested")
     if not polling_task.done():
         await dispatcher.stop_polling()

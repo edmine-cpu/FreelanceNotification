@@ -27,6 +27,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.ai.pricing import _STEPS, round_up
+from app.browser import vpn
 from app.browser.chrome import launch
 from app.browser.prefill import prefill_script
 from app.projects.age import MAX_AGE, can_bid
@@ -227,6 +228,8 @@ class _Session:
     display: asyncio.subprocess.Process
     page: "Page"
     resources: contextlib.AsyncExitStack
+    direct: bool = False
+    connected: bool = False
 
 
 async def _spawn(*args: str, env: dict | None = None) -> asyncio.subprocess.Process:
@@ -254,10 +257,12 @@ def _plain(value: Decimal) -> str:
 
 
 class BrowserBidder:
-    def __init__(self, profile_dir: Path, *, daily_limit: int = 20, display: str = ":99") -> None:
+    def __init__(self, profile_dir: Path, *, daily_limit: int = 20, display: str = ":99", vpn_notice=None) -> None:
         self._profile = Path(profile_dir)
         self._daily_limit = daily_limit
         self._display = display
+        self._vpn_notice = vpn_notice
+        self.vpn_token: str | None = None
         self._lock = asyncio.Lock()
         self._screen_lock = asyncio.Lock()
         # Today's count of sent bids; kept next to the profile so a restart
@@ -398,23 +403,32 @@ class BrowserBidder:
             remote.observing = True
             return True
 
-    async def open_remote(self, bids: list[dict] | None = None) -> str:
+    async def open_remote(self, bids: list[dict] | None = None, *, vpn_token: str | None = None) -> str:
         """Share the existing window temporarily. Initially pause the bot for manual interaction."""
         async with self._lock, self._screen_lock:
+            if vpn_token and vpn_token != self.vpn_token:
+                raise BidSubmitError("session", "Запрос VPN устарел.")
             if self._remote is not None:
+                if vpn_token:
+                    page = await self._raw_page()
+                    await vpn.open_settings(page)
+                    await page.bring_to_front()
+                    self._remote.observing = False
                 return self._remote.password
             password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
             remote = _Remote(password, [], None)
             try:
-                page = await self._page()
-                if bids:
+                page = await self._raw_page() if vpn_token else await self._page()
+                if vpn_token:
+                    await vpn.open_settings(page)
+                elif bids:
                     remote.prefill = await page.context.new_cdp_session(page)
                     await remote.prefill.send("Page.enable")
                     await remote.prefill.send("Page.addScriptToEvaluateOnNewDocument", {
                         "source": prefill_script(bids), "worldName": "queue-helper"})
                 # If the site is asking the owner to sign in, share that exact page.
                 title = (await page.title()).lower()
-                if not any(t in title for t in _CHALLENGE_TITLES) and "/login" not in page.url:
+                if not vpn_token and not any(t in title for t in _CHALLENGE_TITLES) and "/login" not in page.url:
                     await page.goto(bids[0]["url"] if bids else CHECK_URL, wait_until="commit")
                 await page.bring_to_front()
                 fd, secret = tempfile.mkstemp(prefix="vnc-")
@@ -433,8 +447,10 @@ class BrowserBidder:
                     Path(secret).unlink(missing_ok=True)
             except BaseException as exc:
                 await self._disconnect(remote)
-                if not isinstance(exc, Exception):
+                if isinstance(exc, BidSubmitError) or not isinstance(exc, Exception):
                     raise
+                if self._session and self._session.connected and vpn.proxy_error(exc):
+                    await self._vpn_failed()
                 log.exception("could not open the remote screen")
                 raise BidSubmitError("failed", "Не получилось открыть браузер на сервере.") from None
             self._remote = remote
@@ -479,7 +495,60 @@ class BrowserBidder:
             except PlaywrightError:
                 return None  # The tab may be navigating between projects.
 
+    async def prepare_browser(self) -> None:
+        """Warm up the extension without navigating to a project."""
+        async with self._lock:
+            await self._page()
+
+    async def choose_vpn(self, token: str, *, direct: bool) -> bool:
+        """Only the current prompt may change the next Chrome session."""
+        async with self._lock:
+            if not token or token != self.vpn_token:
+                return False
+            if direct:
+                await self.close_remote()
+                if self._session:
+                    await self._session.resources.aclose()
+                    self._session = None
+                await self._raw_page(direct=True)
+                self.vpn_token = None
+            else:
+                self.vpn_token = None
+                await self._page()
+                if self._remote:
+                    self._remote.observing = True
+            return True
+
     async def _page(self) -> "Page":
+        if self.vpn_token:
+            raise BidSubmitError("session", vpn.VPN_ERROR)
+        page = await self._raw_page()
+        session = self._session
+        if os.getenv("FH_BROWSER_VPN") != "fr" or session.direct:
+            return page
+        if session.connected and await vpn.active(page.context):
+            return page
+        session.connected = await vpn.connect(page.context, self._profile)
+        if not session.connected:
+            await self._vpn_failed()
+        if page.url in (vpn.POPUP, "chrome://extensions/"):
+            await page.goto("about:blank")
+        await page.bring_to_front()
+        return page
+
+    async def _vpn_failed(self) -> None:
+        if self._session:
+            self._session.connected = False
+        if self._vpn_notice and not self.vpn_token:
+            self.vpn_token = secrets.token_hex(8)
+            try:
+                await self._vpn_notice(self.vpn_token)
+            except Exception:
+                self.vpn_token = None
+                log.warning("could not deliver the VPN notice")
+        raise BidSubmitError("session", vpn.VPN_ERROR)
+
+    async def _raw_page(self, *, direct: bool = False) -> "Page":
         """One private display, Chrome process and tab for all work under self._lock."""
         from playwright.async_api import async_playwright
 
@@ -497,11 +566,11 @@ class BrowserBidder:
             if display.returncode is not None:
                 raise RuntimeError("private virtual display did not start")
             playwright = await stack.enter_async_context(async_playwright())
-            context = await launch(playwright, self._profile, self._display)
+            context = await launch(playwright, self._profile, self._display, direct=direct)
             stack.push_async_callback(context.close)
             page = context.pages[0] if context.pages else await context.new_page()
             page.set_default_timeout(30_000)
-            self._session = _Session(display, page, stack.pop_all())
+            self._session = _Session(display, page, stack.pop_all(), direct=direct)
             return page
 
     def _clear_stale_lock(self) -> None:
@@ -528,6 +597,8 @@ class BrowserBidder:
             raise
         except PlaywrightError as exc:
             await self._keep_screenshot(page)
+            if self._session and self._session.connected and vpn.proxy_error(exc):
+                await self._vpn_failed()
             log.warning("browser failed on %s: %s", url, exc)
             raise BidSubmitError("failed", "Браузер не смог заполнить форму ставки.") from None
 
