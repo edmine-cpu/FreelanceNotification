@@ -1,9 +1,7 @@
 import asyncio
 import json
-import sqlite3
 import time
 import unittest
-from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +12,7 @@ from app import autopilot
 from app.ai.policy import AI_OWNER_ID
 from app.browser import BidSubmitError, BrowserBidder, order_from_bid, prepared_bid, remote_link, site_limit
 from app.browser.freelancehunt import BidOrder
-from app.browser.prefill import write_extension
+from app.browser.prefill import prefill_script
 from app.projects import Project
 from app.telegram import bid_queue, formatting, keyboards
 
@@ -91,7 +89,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         bidder.submit.assert_not_awaited()
         self.assertEqual(self.store.data["autopilot_blocked"], "session")
         self.assertEqual(len(self.store.data["autopilot_queue"]), 1)
-        self.assertIn("Cloudflare не пропускает автоматическую отправку", text)
+        self.assertIn("Не удалось подтвердить вход", text)
 
     async def test_check_again_midway_keeps_the_rest(self):
         bidder = Mock(close_remote=AsyncMock(return_value=False), check_session=AsyncMock(return_value=""),
@@ -334,49 +332,34 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bidder.remote_password(), "Ab12Cd34")
             self.assertEqual(await bidder.check_session(), "браузер для проверки ещё открыт.")
 
-    def test_chrome_network_cookie_store_survives_profile_renewal(self):
+    async def test_remote_handoff_keeps_tab_and_profile_until_shutdown(self):
+        from app.browser.freelancehunt import _Remote, _Session
         with TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "freelancehunt"
+            profile = Path(tmp) / "profile"
             cookies = profile / "Default" / "Network" / "Cookies"
             cookies.parent.mkdir(parents=True)
-            with closing(sqlite3.connect(cookies)) as db:
-                db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)")
-                db.execute("INSERT INTO cookies VALUES ('.freelancehunt.com', 'login')")
-                db.commit()
+            cookies.write_bytes(b"saved profile")
             bidder = BrowserBidder(profile)
             self.assertTrue(bidder.signed_in())
-            bidder._renew_profile()
-            self.assertTrue(cookies.exists())
-            with closing(sqlite3.connect(cookies)) as db:
-                self.assertEqual(db.execute("SELECT name FROM cookies").fetchall(), [("login",)])
-
-    def test_renewed_profile_keeps_the_sign_in_and_drops_cloudflare_cookies(self):
-        with TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "freelancehunt"
-            (profile / "Default").mkdir(parents=True)
-            (profile / "Default" / "History").write_text("x")
-            with closing(sqlite3.connect(profile / "Default" / "Cookies")) as db:
-                db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
-                db.executemany("INSERT INTO cookies VALUES (?, ?, ?)", [
-                    ("freelancehunt.com", "rmt2", b"login"), (".freelancehunt.com", "cf_clearance", b"a"),
-                    (".freelancehunt.com", "_cfuvid", b"b"), (".cloudflare.com", "cf_clearance", b"c")])
-                db.commit()
-            BrowserBidder(profile)._renew_profile()
-            with closing(sqlite3.connect(profile / "Default" / "Cookies")) as db:
-                self.assertEqual(db.execute("SELECT name, encrypted_value FROM cookies").fetchall(),
-                                 [("rmt2", b"login")])
-            self.assertFalse((profile / "Default" / "History").exists())
-            self.assertTrue((Path(tmp) / "freelancehunt.old" / "Default" / "History").exists())
-            self.assertFalse((Path(tmp) / "freelancehunt.new").exists())
-
-    def test_profile_stays_in_use_when_it_cannot_be_renewed(self):
-        with TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "freelancehunt"
-            (profile / "Default").mkdir(parents=True)
-            (profile / "Default" / "Cookies").write_text("not a database, long enough to be read as one" * 30)
-            with self.assertLogs("app.browser.freelancehunt", "ERROR"):
-                BrowserBidder(profile)._renew_profile()
-            self.assertTrue((profile / "Default" / "Cookies").exists())
+            page = Mock(is_closed=Mock(return_value=False))
+            resources = AsyncMock()
+            bidder._session = _Session(Mock(returncode=None), Mock(returncode=None), page, resources)
+            helpers = [Mock(), Mock()]
+            prefill = AsyncMock()
+            bidder._remote = _Remote("password", helpers, prefill)
+            with patch("app.browser.freelancehunt._stop", new_callable=AsyncMock) as stop:
+                self.assertTrue(await bidder.close_remote())
+                self.assertFalse(await bidder.close_remote())
+                self.assertEqual([call.args[0] for call in stop.await_args_list], helpers[::-1])
+            prefill.detach.assert_awaited_once()
+            self.assertIsNone(bidder.remote_password())
+            with patch.object(bidder, "_open", new_callable=AsyncMock) as opened:
+                self.assertEqual(await bidder.check_session(), "")
+                self.assertIs(opened.await_args.args[0], page)
+            resources.aclose.assert_not_awaited()
+            self.assertEqual(cookies.read_bytes(), b"saved profile")
+            await bidder.shutdown()
+            resources.aclose.assert_awaited_once()
 
     async def test_dead_link_is_removed_when_the_browser_closes_on_time(self):
         bot = Mock(edit_message_text=AsyncMock())
@@ -461,11 +444,10 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((prepared["amounts"]["USD"], prepared["days"]), ("300", 4))
         self.assertEqual(prepared["amounts"]["UAH"], "12500")
         self.assertNotIn("EUR", prepared["amounts"])  # no rate in the snapshot
-        with TemporaryDirectory() as tmp:
-            write_extension(Path(tmp) / "x", [prepared])
-            data = (Path(tmp) / "x" / "bids.js").read_text(encoding="utf-8")
-            self.assertEqual(json.loads(data.removeprefix("const BIDS = ").rstrip(";\n")), [prepared])
-            fill = (Path(tmp) / "x" / "fill.js").read_text(encoding="utf-8")
+        fill = prefill_script([prepared])
+        self.assertIn(json.dumps([prepared]), fill)
+        self.assertIn('location.origin === "https://freelancehunt.com"', fill)
+        self.assertIn('window === window.top', fill)
         # The owner sends the bid, not the helper.
         for forbidden in (".submit(", "requestSubmit"):
             self.assertNotIn(forbidden, fill)

@@ -456,7 +456,7 @@ def remote_screen_keyboard(link: str) -> InlineKeyboardMarkup:
     return _markup(
         [InlineKeyboardButton(text="📱 Открыть браузер", url=link)],
         [_button("✅ Готово, проверь", "ap:remote:done")],
-        [_button("✖️ Закрыть браузер", "ap:remote:close")],
+        [_button("✖️ Отключить экран", "ap:remote:close")],
     )
 
 

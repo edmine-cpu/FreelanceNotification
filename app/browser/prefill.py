@@ -1,21 +1,9 @@
-"""The owner's helper in the remote browser: a small Chromium extension that opens
+"""The owner's helper in the remote browser: an isolated script that opens
 Freelancehunt's bid form, writes the prepared bid into it and, once the owner has
 sent it, goes to the next queued project. It never sends a bid: the only button it
 presses is "Сделать ставку", which slides the form in; the owner reads and sends."""
 
 import json
-from pathlib import Path
-
-_MANIFEST = {
-    "manifest_version": 3,
-    "name": "Отклики из очереди",
-    "version": "1.1",
-    "content_scripts": [{
-        "matches": ["https://freelancehunt.com/*"],
-        "js": ["bids.js", "fill.js"],
-        "run_at": "document_idle",
-    }],
-}
 
 _FILL = r"""(() => {
   // Only on the site's own pages: the Cloudflare check is left as it is.
@@ -167,9 +155,11 @@ _FILL = r"""(() => {
 """
 
 
-def write_extension(directory: Path, bids: list[dict]) -> None:
-    """bids: id, url, title, comment, days and amounts by currency."""
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "manifest.json").write_text(json.dumps(_MANIFEST, ensure_ascii=False), encoding="utf-8")
-    (directory / "bids.js").write_text(f"const BIDS = {json.dumps(bids)};\n", encoding="utf-8")
-    (directory / "fill.js").write_text(_FILL, encoding="utf-8")
+def prefill_script(bids: list[dict]) -> str:
+    """Run only in the shared tab, in a separate JS world on Freelancehunt."""
+    return (
+        'if (window === window.top && location.origin === "https://freelancehunt.com") {\n'
+        '  document.addEventListener("DOMContentLoaded", () => {\n'
+        f'    const BIDS = {json.dumps(bids)};\n'
+        + _FILL + '\n  }, {once: true});\n}'
+    )

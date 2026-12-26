@@ -270,7 +270,7 @@ async def _settle(bot, chat_id, *, user_id: int, store, settings, ai_store, sour
 async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -> None:
     await asyncio.sleep(REMOTE_MINUTES * 60)
     if deps["bidder"].remote_password() == password:
-        # The link dies with the browser: do not leave its button in the chat.
+        # Remote access expires: do not leave its button in the chat.
         try:
             await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=formatting.REMOTE_EXPIRED)
         except Exception:
@@ -280,7 +280,7 @@ async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -
 
 async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_store, source=None,
                  timed_out: bool = False, selected=None) -> None:
-    """After the check: close the remote browser, see that Freelancehunt opens,
+    """After the check: disconnect the remote screen, see that Freelancehunt opens,
     lift the block and send the queue."""
     if user_id in _RUNNING:
         return

@@ -249,26 +249,22 @@ def remote_opened(minutes: int, queued: int) -> str:
         how = "Открой ссылку на телефоне, пройди проверку Cloudflare или войди в аккаунт, потом нажми «Готово»."
     return ("📱 <b>Браузер открыт</b>\n"
             f"{how}\n\n"
-            f"Через {minutes} мин. браузер закроется сам, и я проверю вход. "
-            "Пока он открыт, сам я отклики не отправляю.\n"
+            f"Через {minutes} мин. ссылка отключится. Chrome останется открытым. "
+            "Пока у тебя есть доступ к экрану, я не отправляю отклики.\n"
             "Пароль уже в ссылке, не пересылай её.")
 
 
-REMOTE_CLOSED = "Браузер закрыт. Автопилот по-прежнему ждёт проверки."
-REMOTE_EXPIRED = "📱 Браузер закрылся по времени, старая ссылка больше не работает."
+REMOTE_CLOSED = "Доступ к экрану отключён. Chrome остался открыт. Автопилот по-прежнему ждёт проверки."
+REMOTE_EXPIRED = "📱 Ссылка истекла. Chrome остался открыт."
 
 
 def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, left: int = 0) -> str:
-    head = "Браузер закрылся по времени. " if timed_out else ""
+    head = "Ссылка на экран истекла. " if timed_out else ""
     if problem == CLOUDFLARE_CHECK:
-        # Passing it again in the open browser does not help: the refusal is for the bot's own run.
         done = f"✅ <b>Отправлено тобой: {placed}</b>\n" if placed else ""
-        rest = (f"Ждут отправки: <b>{left}</b>. Нажми «📱 Открыть браузер»: они уже будут вписаны в форму."
-                if left else "Очередь пуста. Новые отклики подготовлю и сложу в неё.")
-        return (f"{done}{head}{rest}\n\n"
-                "Сам отправить не могу: Cloudflare не пропускает автоматическую отправку, "
-                "даже когда в открытом браузере сайт работает. "
-                "В режиме «Авто» проверяю дальше и напишу, когда она заработает.")
+        return (f"{done}{head}Ждут отправки: <b>{left}</b>.\n\n"
+                "Не удалось подтвердить вход. Возможно, Cloudflare снова запрашивает проверку. "
+                "Нажми «📱 Открыть браузер», проверь страницу и нажми «Готово».")
     return ("⚠️ <b>Вход ещё не работает</b>\n"
             f"{head}{html.escape(problem)}\n\n"
             "Открой браузер ещё раз. Очередь откликов сохранена.")
@@ -276,7 +272,7 @@ def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, lef
 
 def browser_report(placed: int, left: int, *, timed_out: bool = False) -> str:
     """After a visit in the "browser" mode: what the owner sent and what still waits."""
-    lines = ["📱 Браузер закрылся по времени."] if timed_out else []
+    lines = ["📱 Ссылка на экран истекла."] if timed_out else []
     if placed:
         lines.append(f"✅ <b>Отправлено тобой: {placed}</b>")
     lines.append(f"Ждут отправки: <b>{left}</b>. Открой браузер ещё раз: они уже будут вписаны в форму." if left
@@ -298,7 +294,7 @@ def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, s
         head = "📤 <b>Отправил отклики из очереди</b>" if sent else "📤 <b>Очередь откликов</b>"
     lines = [head]
     if timed_out:
-        lines.append("Браузер закрылся по времени, проверку ты уже прошёл.")
+        lines.append("Ссылка истекла, вход подтверждён.")
     if sent or failed or skipped or left:
         lines.append(f"Из очереди отправлено: <b>{sent}</b>")
     if skipped:

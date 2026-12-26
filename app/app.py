@@ -140,6 +140,8 @@ async def run(settings: Settings) -> None:
     for task in pending:
         task.cancel()
     await asyncio.gather(*pending, return_exceptions=True)
+    if bidder is not None:
+        await bidder.shutdown()
     await http.aclose()
     ai_store.close()
     await source.aclose()
