@@ -154,7 +154,8 @@ async def handle_autopilot(callback: CallbackQuery, settings: Settings, store: S
     await callback.answer(toast)
 
 
-async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, user_id: int) -> views.View:
+async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, user_id: int,
+                       source=None) -> views.View:
     """Every bid waiting in the queue, why, and when it is tried next."""
     prefs = await store.prefs()
     pilot = await autopilot.load(store, settings, bidder)
@@ -163,7 +164,7 @@ async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, 
     for item in bid_queue.items(prefs):
         if ai_store is not None and ai_store.bid_sent(user_id, item["id"]):
             continue
-        project = await store.find_project(item["id"]) or await store.find_project(item["id"], manual=True)
+        project = await bid_queue.find_project(store, item, source)
         entries.append((item, project))
     tz = getattr(settings, "ai_cost_timezone", None)
     try:
@@ -175,8 +176,7 @@ async def queue_screen(settings: Settings, store: StateStore, bidder, ai_store, 
         blocked=bool(pilot.blocked), recheck_at=bid_queue.recheck_at(user_id),
         recheck_minutes=bid_queue.RECHECK_MINUTES, site_until=site_until,
         sent_today=common.sent_today(bidder) or 0, daily_limit=pilot.daily_limit)
-    text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES,
-                                   max_age=bid_queue.MAX_AGE)
+    text = formatting.format_queue(entries, status=status, now=now, tz=tz, max_tries=bid_queue.MAX_TRIES)
     return text, keyboards.queue_keyboard([item["id"] for item, _ in entries[:formatting.QUEUE_SHOWN]])
 
 
@@ -211,7 +211,7 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
         else:
             bid_queue.start(bid_queue.send_queue(callback.bot, chat_id, force=True, **deps))
         toast = formatting.QUEUE_SENDING
-    await edit(callback, *await queue_screen(settings, store, bidder, ai_store, user_id))
+    await edit(callback, *await queue_screen(settings, store, bidder, ai_store, user_id, source))
     await callback.answer(toast)
 
 

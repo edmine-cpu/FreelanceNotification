@@ -281,7 +281,7 @@ def site_limit_alert(cause: str) -> str:
 
 
 def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, stopped: str,
-                left: int, timed_out: bool = False, resumed: bool = True) -> str:
+                left: int, held: int = 0, timed_out: bool = False, resumed: bool = True) -> str:
     if resumed:
         head = "✅ <b>Вход работает, автопилот снова отправляет</b>"
     else:
@@ -292,15 +292,18 @@ def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, s
     if sent or failed or skipped or left:
         lines.append(f"Из очереди отправлено: <b>{sent}</b>")
     if skipped:
-        lines.append(f"Уже не нужны (отклик есть или проекта нет): {skipped}")
+        lines.append(f"Отклик на проекте уже есть: {skipped}")
     if failed:
         lines += ["", "Не отправились, причина в сообщении проекта:", *_bulk_items(failed)]
     if stopped:
         lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
         if left:
             lines.append(f"Остались в очереди: {left}. Отправлю сам, когда лимит снимется.")
-    elif left:
+    elif left > held:
         lines += ["", f"Остались в очереди: {left}. Повторю сам, время видно в «⏳ Очередь»."]
+    if held and not stopped:
+        lines += ["", f"Сам больше не повторяю: {held}. Они остаются в «⏳ Очередь», отправить можно "
+                      "через «📱 Открыть браузер»."]
     return "\n".join(lines)
 
 
@@ -308,7 +311,7 @@ RECHECK_PASSED = "🛡 Проверил сам: Freelancehunt снова отк�
 
 
 def tries_used(reason: str, tries: int) -> str:
-    return f"{reason} Попыток было: {tries}, больше не повторяю."
+    return f"{reason} Попыток было: {tries}, больше не повторяю. Отклик остаётся в очереди."
 
 
 QUEUE_WHY = {
@@ -366,7 +369,7 @@ def queue_status(*, now: float, tz: str | None, auto: bool, paused: bool, blocke
 
 
 def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now: float, tz: str | None,
-                 max_tries: int, max_age: float) -> str:
+                 max_tries: int) -> str:
     """The queue screen: every waiting bid, why it waits and what happens next."""
     if not entries:
         return ("⏳ <b>Очередь откликов пуста</b>\n\n"
@@ -375,25 +378,23 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
     lines = [f"⏳ <b>Очередь откликов</b>: {len(entries)}", status, ""]
     for number, (item, project) in enumerate(entries[:QUEUE_SHOWN], start=1):
         if project is None:
-            lines.append(f"{number}. Проект {html.escape(item['id'])}: его больше нет, уберу из очереди.")
+            lines.append(f"{number}. Проект {html.escape(item['id'])}: на бирже его не нашёл. Отклик остаётся в очереди.")
             continue
         link = f'<a href="{html.escape(project.url, quote=True)}">{html.escape(_clip(project.title, 60))}</a>'
-        detail = [QUEUE_WHY.get(item.get("why"), "⏳ ждёт отправки")]
+        detail = ["⚠️ не отправился" if item.get("hold") else QUEUE_WHY.get(item.get("why"), "⏳ ждёт отправки")]
         if item.get("why") == "failed":
             err = (item.get("err") or "").strip()
             if err:
                 detail[0] += f": {html.escape(_clip(err, 100))}"
             tries = int(item.get("tries") or 1)
             nxt = item.get("next") or 0
-            detail.append(f"попытка {tries} из {max_tries}, следующая "
+            detail.append("сам больше не повторяю" if item.get("hold") else f"попытка {tries} из {max_tries}, следующая "
                           + (f"в {_when(nxt, tz, now)}" if nxt > now else "при ближайшей проверке"))
         detail.append(f"с {_when(item.get('at') or now, tz, now)}" + (" · кнопкой" if item.get("src") == "manual" else ""))
-        if now - (item.get("at") or now) > max_age:
-            detail.append("старше 3 дней, уберу")
         lines += [f"{number}. {link}", "    " + " · ".join(detail)]
     if len(entries) > QUEUE_SHOWN:
         lines.append(f"… и ещё {len(entries) - QUEUE_SHOWN}")
-    lines += ["", "«✖️ N» убирает отклик из очереди, черновик остаётся в его сообщении."]
+    lines += ["", "Сам неотправленные отклики не убираю. «✖️ N» убирает из очереди, черновик остаётся в его сообщении."]
     return "\n".join(lines)
 
 

@@ -71,12 +71,13 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         text = await self.resume({"autopilot_blocked": "session", "autopilot_queue": self.queue("1", "gone", "2")},
                                  bidder)
         self.assertNotIn("autopilot_blocked", self.store.data)
-        self.assertNotIn("autopilot_queue", self.store.data)
+        # A bid whose project cannot be found is not thrown away: it is held.
+        self.assertEqual([(i["id"], i["hold"]) for i in self.store.data["autopilot_queue"]], [("gone", True)])
         self.assertEqual([c.args[0].url for c in bidder.submit.await_args_list], [URL.format(1), URL.format(2)])
         self.assertEqual(bidder.submit.await_args.kwargs, {"daily_limit": 7})
         self.assertEqual(self.ai_store.mark_bid_sent.call_count, 2)
         self.assertIn("Из очереди отправлено: <b>2</b>", text)
-        self.assertIn("Уже не нужны", text)
+        self.assertIn("Сам больше не повторяю: 1", text)
         edited = [c.kwargs["message_id"] for c in self.bot.edit_message_text.await_args_list]
         self.assertEqual(edited, [100, 102])
 
@@ -187,7 +188,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     def item(pid, **extra):
         return {"id": pid, "v": f"v{pid}", "msg": 100, "at": 2_000_000_000, **extra}
 
-    async def test_a_browser_failure_is_retried_then_given_up(self):
+    async def test_a_browser_failure_is_retried_then_held(self):
         error = BidSubmitError("failed", "Браузер не смог заполнить форму ставки.")
         left = await self.drain([self.item("1")], AsyncMock(side_effect=error))
         self.assertEqual((left[0]["tries"], left[0]["why"]), (1, "failed"))
@@ -195,10 +196,37 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         left = await self.drain(left, AsyncMock(side_effect=error), force=True)
         self.assertEqual(left[0]["tries"], 2)
         left = await self.drain(left, AsyncMock(side_effect=error), force=True)
-        self.assertEqual(left, [])
+        self.assertEqual([(i["id"], i["hold"], i["tries"]) for i in left], [("1", True, 3)])
         report = self.bot.send_message.await_args.kwargs["text"]
         self.assertIn("Попыток было: 3, больше не повторяю.", report)
         self.assertIn("Отклик не отправлен", self.bot.edit_message_text.await_args.kwargs["text"])
+
+    async def test_unsent_bids_never_leave_the_queue_on_their_own(self):
+        old = self.item("1", at=1)
+        self.assertEqual([i["id"] for i in await self.drain([old], AsyncMock(
+            side_effect=BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)))], ["1"])
+        refused = AsyncMock(side_effect=BidSubmitError("unavailable", "На странице нет формы ставки."))
+        held = await self.drain([old], refused)
+        self.assertEqual((held[0]["hold"], held[0]["err"]), (True, "На странице нет формы ставки."))
+        # Held: the bot does not try again on its own, the owner's button does.
+        self.assertFalse(bid_queue.due({"autopilot_queue": held}))
+        refused.reset_mock()
+        self.assertEqual(await self.drain(held, refused), held)
+        refused.assert_not_awaited()
+        sent = AsyncMock()
+        self.assertFalse(await self.drain(held, sent, force=True))
+        sent.assert_awaited_once()
+
+        store = Store({})
+        for n in range(70):
+            await bid_queue.enqueue(store, str(n), f"v{n}", n)
+        self.assertEqual(len(store.data["autopilot_queue"]), 70)
+
+    async def test_a_project_missing_from_the_lists_is_read_from_the_site(self):
+        source = Mock(fetch_project=AsyncMock(return_value=project("gone")))
+        self.assertEqual((await bid_queue.find_project(Store({}), {"id": "gone"}, source)).id, "gone")
+        source.fetch_project.side_effect = RuntimeError("API is down")
+        self.assertIsNone(await bid_queue.find_project(Store({}), {"id": "gone"}, source))
 
     async def test_a_bid_waiting_out_its_pause_is_not_tried(self):
         submit = AsyncMock()
@@ -268,14 +296,13 @@ class QueueScreenTests(unittest.TestCase):
         status = formatting.queue_status(now=now, tz="Europe/Kyiv", auto=True, paused=False, blocked=False,
                                          recheck_at=None, recheck_minutes=30, site_until=now + 3600,
                                          sent_today=3, daily_limit=20)
-        text = formatting.format_queue(entries, status=status, now=now, tz="Europe/Kyiv", max_tries=3,
-                                       max_age=3 * 86400)
+        text = formatting.format_queue(entries, status=status, now=now, tz="Europe/Kyiv", max_tries=3)
         self.assertIn("Очередь откликов</b>: 3", text)
         self.assertIn("Лимит ставок Freelancehunt: отправлю после", text)
         self.assertIn("CRM 1", text)
         self.assertIn("попытка 2 из 3, следующая в", text)
         self.assertIn("· кнопкой", text)
-        self.assertIn("Проект 3: его больше нет", text)
+        self.assertIn("Проект 3: на бирже его не нашёл. Отклик остаётся", text)
         buttons = [b.callback_data for row in keyboards.queue_keyboard(["1", "2"]).inline_keyboard for b in row]
         self.assertEqual(buttons[:4], ["ap:queue:go", "ap:queue", "ap:queue:del:1", "ap:queue:del:2"])
         main = keyboards.main_keyboard(owner=True, active=True, queued=2)
@@ -353,7 +380,8 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
         ai_store = Mock(bid=Mock(side_effect=lambda user, pid, version: bid(pid)),
                         bid_sent=Mock(side_effect=lambda user, pid: pid in marked),
                         mark_bid_sent=Mock(side_effect=lambda user, pid: marked.add(pid)))
-        source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid in on_site))
+        source = Mock(has_my_bid=AsyncMock(side_effect=lambda pid, ts: pid in on_site),
+                      fetch_project=AsyncMock(return_value=None))
         bidder = Mock(open_remote=AsyncMock(return_value="Ab12Cd34"), close_remote=AsyncMock(return_value=True),
                       check_session=AsyncMock(return_value="Freelancehunt показал проверку Cloudflare."))
         settings = SimpleNamespace(fh_remote_url="https://fh.example", ai_cost_timezone="Europe/Kyiv")
@@ -363,17 +391,17 @@ class RemoteScreenTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bid_queue, "start", lambda coro: coro.close()):
             await bid_queue.open_screen(bot, 7, **deps)
         # "1" was already on the site: neither offered nor counted as sent in this visit.
-        self.assertEqual([b["id"] for b in bidder.open_remote.await_args.args[0]], ["2", "3"])
+        self.assertEqual([b["id"] for b in bidder.open_remote.await_args.args[0]], ["2", "3", "old"])
         text = bot.send_message.await_args.kwargs["text"]
-        self.assertIn("Откликов готово: <b>2</b>", text)
+        self.assertIn("Откликов готово: <b>3</b>", text)
         self.assertIn("Через 15 мин.", text)
         on_site.add("2")
         await bid_queue.resume(bot, 7, **deps)
         bidder.note_manual.assert_called_once_with(1)
-        self.assertEqual([i["id"] for i in store.data["autopilot_queue"]], ["3"])
+        self.assertEqual([i["id"] for i in store.data["autopilot_queue"]], ["3", "old", "gone"])
         text = bot.send_message.await_args.kwargs["text"]
         self.assertIn("Отправлено тобой: 1", text)
-        self.assertIn("Ждут отправки: <b>1</b>", text)
+        self.assertIn("Ждут отправки: <b>3</b>", text)
         self.assertEqual(marked, {"1", "2"})
 
     def test_prepared_bid_has_a_price_for_every_form_currency(self):
