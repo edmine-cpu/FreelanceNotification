@@ -226,7 +226,7 @@ NEEDS_YOU_PREPARE = "⚠️ Не получилось подготовить о�
 def autopilot_blocked_alert(cause: str, *, remote: bool = False) -> str:
     """cause: what the browser met, e.g. the Cloudflare check or an expired session.
     remote: the check can be passed from a phone through the bot's link."""
-    how = ("Нажми «📱 Открыть браузер»: пришлю ссылку, с телефона останется проверить и отправить, отклики уже вписаны в форму."
+    how = ("Нажми «📱 Открыть браузер», пройди проверку с телефона или войди в аккаунт и нажми «Готово»."
            if remote else
            "Открой браузер на сервере, пройди проверку или войди в аккаунт и нажми кнопку ниже.")
     return ("⚠️ <b>Автопилот остановлен</b>\n"
@@ -243,10 +243,16 @@ VPN_NOTICE = ("⚠️ <b>Planet VPN не подтвердил подключен
 REMOTE_OFF = ("Браузер с телефона на сервере не настроен. Открой его с компьютера "
               "(deploy/README.md, «Автоотклик через браузер») и нажми «Я прошёл проверку».")
 REMOTE_BUSY = "Сначала дождись проверки входа: она уже идёт."
-RESUME_STARTED = "Проверяю вход. Потом отправлю отклики из очереди."
+RESUME_STARTED = "Проверяю вход в открытой вкладке."
 
 
-def remote_opened(minutes: int, queued: int) -> str:
+def remote_opened(minutes: int, queued: int, *, external: bool = False) -> str:
+    if external:
+        action = ("Проверь первый отклик и отправь его сам. Нажми «Готово», чтобы сверить очередь."
+                  if queued else "Проверь, что открыта вкладка твоего аккаунта. При необходимости войди вручную. "
+                  "Нажми «Готово», когда можно продолжать работу в выбранном режиме.")
+        return (f"📱 <b>Firefox на сервере</b>\n{action}\n\n"
+                f"Через {minutes} мин. доступ к экрану отключится. Firefox останется открыт. Не пересылай ссылку.")
     if queued:
         how = (f"Откликов готово: <b>{queued}</b>. Открой ссылку: форма уже открыта, текст, сумма и срок вписаны. "
                "Проверь и отправь, следующий откроется сам. "
@@ -260,10 +266,10 @@ def remote_opened(minutes: int, queued: int) -> str:
             "Пароль уже в ссылке, не пересылай её.")
 
 
-REMOTE_WATCHING = ("Экран остаётся подключённым. Можешь наблюдать за действиями бота. "
-                   "Пока бот работает, не нажимай кнопки в браузере.")
-REMOTE_CLOSED = "Доступ к экрану отключён. Chrome остался открыт."
-REMOTE_EXPIRED = "📱 Ссылка истекла. Chrome остался открыт."
+REMOTE_WATCHING = ("Экран остаётся подключённым. После подтверждения входа можно наблюдать за работой бота. "
+                   "Если проверка не пройдена, закончи её вручную и нажми «Готово» ещё раз.")
+REMOTE_CLOSED = "Доступ к экрану отключён. Браузер остался открыт."
+REMOTE_EXPIRED = "📱 Ссылка истекла. Браузер остался открыт."
 
 
 def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, left: int = 0) -> str:
@@ -681,7 +687,7 @@ def format_autopilot(pilot: autopilot.Autopilot, skill_ids: list[int], *, sent_t
         f"Бюджет: <b>{budget_name(pilot)}</b>",
     ]
     if signed_in is not None:
-        state = "нужен повторный вход" if pilot.blocked or not signed_in else "в порядке"
+        state = "ожидаю подтверждения" if pilot.blocked or not signed_in else "в порядке"
         lines.append(f"Вход в Freelancehunt: <b>{state}</b>")
     else:
         lines += ["", "Режим «Авто» недоступен: на сервере не включена отправка откликов."]

@@ -227,12 +227,19 @@ async def open_screen(bot, chat_id, *, user_id: int, store, settings, bidder, ai
     # What was sent before this visit leaves the queue first and is not counted as sent in it.
     await _settle(bot, chat_id, user_id=user_id, store=store, settings=settings, ai_store=ai_store, source=source)
     # A fresh login must finish before the first project or any prefill script is opened.
-    bids = [] if not bidder.signed_in() else await _prepared(user_id, store, ai_store, source, selected)
+    external = getattr(bidder, "manual_handoff", False) is True
+    with_forms = bidder.signed_in() and (not external or (await autopilot.load(store, settings, bidder)).owner_sends)
+    bids = await _prepared(user_id, store, ai_store, source, selected) if with_forms else []
     password = await bidder.open_remote(bids)
     queued = len(bids)
-    message = await bot.send_message(chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued),
-                           reply_markup=keyboards.remote_screen_keyboard(remote_link(settings.fh_remote_url, password)),
-                           parse_mode="HTML")
+    try:
+        message = await bot.send_message(
+            chat_id=chat_id, text=formatting.remote_opened(REMOTE_MINUTES, queued, external=external),
+            reply_markup=keyboards.remote_screen_keyboard(remote_link(settings.fh_remote_url, password)),
+            parse_mode="HTML")
+    except BaseException:
+        await bidder.close_remote(password=password)
+        raise
     start(_close_on_time(bot, chat_id, password, message.message_id, user_id=user_id, store=store, settings=settings,
                          bidder=bidder, ai_store=ai_store, source=source))
 
@@ -283,7 +290,7 @@ async def _close_on_time(bot, chat_id, password: str, message_id: int, **deps) -
             await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=formatting.REMOTE_EXPIRED)
         except Exception:
             log.warning("could not remove the closed browser's link in %s", chat_id)
-        if was_busy:
+        if was_busy and getattr(bidder, "manual_handoff", False) is not True:
             await resume(bot, chat_id, timed_out=True, **deps)
 
 
@@ -302,7 +309,8 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
             bidder.note_manual(placed)
             for _ in range(placed):
                 bid_sent_now(user_id)
-        if (await autopilot.load(store, settings, bidder)).owner_sends:
+        pilot = await autopilot.load(store, settings, bidder)
+        if pilot.owner_sends:
             if not bidder.signed_in():
                 problem = await bidder.check_session(background=True) if timed_out else await bidder.check_session()
                 if problem:
@@ -324,6 +332,10 @@ async def resume(bot, chat_id, *, user_id: int, store, settings, bidder, ai_stor
             return
         await store.update_prefs(autopilot_blocked=None)
         _RECHECKED.pop(user_id, None)
+        if (getattr(bidder, "manual_handoff", False) is True
+                and (pilot.paused() or pilot.effective_mode != autopilot.MODE_AUTO)):
+            await _say(bot, chat_id, "Вход подтверждён. Автоматическая отправка отключена.", keyboards.hide_keyboard())
+            return
         text, markup, _ = await _drain(bot, chat_id, user_id=user_id, store=store, settings=settings,
                                        bidder=bidder, ai_store=ai_store, source=source, timed_out=timed_out,
                                        force=True, selected=selected)

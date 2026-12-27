@@ -1,0 +1,7 @@
+{
+  "name": "fh_owner",
+  "description": "Private connection to the owner's notifier",
+  "path": "/opt/fh-bridge/host.py",
+  "type": "stdio",
+  "allowed_extensions": ["owner@freelancenotify.local"]
+}

@@ -11,6 +11,8 @@ services:
     environment:
       # Direct until the owner opts back into Planet VPN with FH_BROWSER_VPN=fr.
       FH_BROWSER_VPN: ${FH_BROWSER_VPN:-off}
+      # The owner window lives outside Compose. An unavailable socket pauses the bot.
+      FH_FIREFOX_SOCKET_DIR: ${FH_FIREFOX_SOCKET_DIR-/run/fh-owner-firefox/bot}
       STATE_FILE: /data/state.json
       QUOTE_FILE: /data/quotes.json
       # The remote screen for the Cloudflare check, behind nginx with HTTPS.
@@ -22,6 +24,7 @@ services:
       - "127.0.0.1:6081:6081"
     volumes:
       - ./data:/data
+      - /run/fh-owner-firefox/bot:/run/fh-owner-firefox/bot:ro
     logging:
       driver: json-file
       options:

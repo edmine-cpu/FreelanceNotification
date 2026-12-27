@@ -1,0 +1,9 @@
+{
+  "manifest_version": 2,
+  "name": "Freelancehunt Notification",
+  "description": "Подключает текущую вкладку Freelancehunt к личному боту.",
+  "version": "1.0",
+  "browser_specific_settings": {"gecko": {"id": "owner@freelancenotify.local"}},
+  "permissions": ["nativeMessaging", "https://freelancehunt.com/*", "https://www.freelancehunt.com/*"],
+  "background": {"scripts": ["background.js"]}
+}

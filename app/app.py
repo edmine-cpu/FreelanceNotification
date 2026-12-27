@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
+
 import httpx
 
 from app.config import Settings
@@ -12,6 +14,7 @@ from app.ai.cases import ensure_cases_json
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.prompt_store import upgrade_stock_prompts
 from app.browser import BidSubmitError, BrowserBidder
+from app.browser.firefox import FirefoxBidder
 from app.browser.watch import serve_watch
 from app.notifier.outcomes import OutcomeTracker
 from app.notifier.public import PublicNotifier
@@ -91,8 +94,14 @@ async def run(settings: Settings) -> None:
             await bot.send_message(chat_id=AI_OWNER_ID, text=formatting.VPN_NOTICE,
                                    reply_markup=keyboards.vpn_keyboard(token, remote=bool(settings.fh_remote_url)))
 
-        bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit,
-                               vpn_notice=vpn_notice)
+        # Planet VPN is a Chrome extension. Never route a requested VPN session through direct Firefox.
+        directory = os.getenv("FH_FIREFOX_SOCKET_DIR")
+        if directory and os.getenv("FH_BROWSER_VPN") != "fr":
+            bidder = FirefoxBidder(settings.fh_browser_profile, socket_dir=Path(directory),
+                                   source=source, daily_limit=settings.fh_auto_submit_daily_limit)
+        else:
+            bidder = BrowserBidder(settings.fh_browser_profile, daily_limit=settings.fh_auto_submit_daily_limit,
+                                   vpn_notice=vpn_notice)
         if settings.fh_remote_url:
             viewer = await serve_watch(bidder, bot.token)
         log.info("auto submit on: profile %s, signed in=%s", settings.fh_browser_profile, bidder.signed_in())
@@ -113,7 +122,8 @@ async def run(settings: Settings) -> None:
         dispatcher.start_polling(bot, handle_signals=False),
         name="updates-polling",
     )
-    if bidder is not None and (os.getenv("FH_BROWSER_VPN") == "fr" or bidder.reset_requested()):
+    if bidder is not None and (isinstance(bidder, FirefoxBidder) or os.getenv("FH_BROWSER_VPN") == "fr"
+                               or bidder.reset_requested()):
         async def prepare():
             try:
                 await bidder.prepare_browser()
