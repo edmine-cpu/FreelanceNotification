@@ -104,6 +104,44 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.bidder.signed_in())
             self.assertEqual([call.args[0] for call in request.await_args_list], ["open", "status"])
 
+    async def test_next_project_waits_for_previous_bid_to_finish_loading(self):
+        self.bidder._confirmed = True
+        self.bidder._source.has_my_bid = AsyncMock(side_effect=[False, True, False, True])
+        second = BidOrder(self.order.url.replace("42.html", "43.html"), self.order.comment,
+                          self.order.amount, self.order.currency, self.order.days, published_ts=int(time.time()))
+        request = AsyncMock(side_effect=[
+            {"state": "opened"}, {"state": "signed", "project": "42.html", "currency": "USD"},
+            {"state": "filled"}, {"state": "clicked"},
+            {"state": "loading"}, {"state": "loading"}, {"state": "opened"}, {"state": "loading"},
+            {"state": "signed", "project": "43.html", "currency": "USD"},
+            {"state": "filled"}, {"state": "clicked"}])
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()):
+            await self.bidder.submit(self.order)
+            await self.bidder.submit(second)
+        self.assertEqual([c.kwargs["project"] for c in request.await_args_list if c.args == ("submit",)],
+                         ["42.html", "43.html"])
+        self.assertEqual(self.bidder.sent_today(), 2)
+
+    async def test_loading_handoff_waits_but_challenge_still_stops(self):
+        request = AsyncMock(side_effect=[{"state": "loading"}, {"state": "signed"},
+                                         {"state": "loading"}, {"state": "challenge"}])
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()):
+            self.assertEqual(await self.bidder.check_session(), "")
+            self.assertEqual(await self.bidder.check_session(), CLOUDFLARE_CHECK)
+            self.assertFalse(self.bidder.signed_in())
+
+    async def test_slow_page_does_not_claim_login_failed_or_retry_submit(self):
+        from app.telegram import formatting
+        request = AsyncMock(return_value={"state": "loading"})
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()), \
+                patch("app.browser.firefox._LOAD_POLLS", 3):
+            text = formatting.resume_failed(await self.bidder.check_session())
+            self.assertIn("загружается", text)
+            self.assertNotIn("Вход ещё не работает", text)
+            with self.assertRaises(ValueError):
+                await self.bidder._ready("submit")
+            self.assertEqual(request.await_count, 3)
+
     async def test_form_has_to_match_and_api_confirms_a_single_click(self):
         self.bidder._confirmed = True
         self.bidder._source.has_my_bid = AsyncMock(side_effect=[False, True])

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from app import autopilot
 from app.browser import CLOUDFLARE_CHECK
+from app.browser.firefox import PAGE_LOADING
 from app.projects import Category, Project
 
 MAX_DESC = 300
@@ -226,6 +227,8 @@ NEEDS_YOU_PREPARE = "⚠️ Не получилось подготовить о�
 def autopilot_blocked_alert(cause: str, *, remote: bool = False) -> str:
     """cause: what the browser met, e.g. the Cloudflare check or an expired session.
     remote: the check can be passed from a phone through the bot's link."""
+    if cause == PAGE_LOADING:
+        return f"⏳ <b>Страница ещё загружается</b>\n{cause}\nОчередь откликов сохранена."
     how = ("Нажми «📱 Открыть браузер», пройди проверку с телефона или войди в аккаунт и нажми «Готово»."
            if remote else
            "Открой браузер на сервере, пройди проверку или войди в аккаунт и нажми кнопку ниже.")
@@ -274,6 +277,8 @@ REMOTE_EXPIRED = "📱 Ссылка истекла. Браузер осталс�
 
 def resume_failed(problem: str, *, timed_out: bool = False, placed: int = 0, left: int = 0) -> str:
     head = "Ссылка на экран истекла. " if timed_out else ""
+    if problem == PAGE_LOADING:
+        return f"{head}{autopilot_blocked_alert(problem)}"
     if problem == CLOUDFLARE_CHECK:
         done = f"✅ <b>Отправлено тобой: {placed}</b>\n" if placed else ""
         return (f"{done}{head}Ждут отправки: <b>{left}</b>.\n\n"

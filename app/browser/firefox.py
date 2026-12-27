@@ -22,6 +22,8 @@ _OFFLINE = "Нет связи с расширением Firefox. Вкладку 
 _CONFIRM = "Открой вкладку Freelancehunt в Firefox и нажми «Я прошёл, продолжай»."
 _CHANGED = "Вкладка или поля формы изменились. Проверь проект вручную."
 _UNKNOWN = "Не удалось подтвердить отправку. Проверь свои ставки перед повтором."
+PAGE_LOADING = "Firefox ещё загружает страницу. Когда она откроется, нажми «Я прошёл, продолжай»."
+_LOAD_POLLS = 120
 
 
 class FirefoxBidder(BrowserBidder):
@@ -76,17 +78,31 @@ class FirefoxBidder(BrowserBidder):
     def _problem(state):
         return {
             "signed": "", "challenge": CLOUDFLARE_CHECK, "login": "Нужен вход в Freelancehunt.",
-            "outside": _CONFIRM, "loading": "Дождись загрузки страницы и нажми «Готово».",
+            "outside": _CONFIRM, "loading": PAGE_LOADING,
             "unknown": "Не вижу входа. Открой свой кабинет и нажми «Готово».",
             "changed": _CHANGED,
         }.get(state, _OFFLINE)
+
+    async def _ready(self, op, **args):
+        # Firefox may still be rendering the previous bid after the API confirms it.
+        # The extension reports loading BEFORE dispatch. Never replay a submit or a lost response.
+        if op not in ("status", "open", "fill"):
+            raise ValueError("unsafe operation")
+        for attempt in range(_LOAD_POLLS):
+            result = await self._request(op, **args)
+            if result["state"] != "loading":
+                if attempt:
+                    log.info("Firefox ready for %s after %d loading checks", op, attempt)
+                return result
+            await asyncio.sleep(.5)
+        raise BidSubmitError("session", PAGE_LOADING)
 
     async def check_session(self, *, background=False):
         async with self._lock, self._screen_lock:
             if background and (not self._confirmed or self.remote_busy()):
                 return _CONFIRM
             try:
-                problem = self._problem((await self._request("status"))["state"])
+                problem = self._problem((await self._ready("status"))["state"])
             except BidSubmitError as exc:
                 problem = str(exc)
             self._confirmed = not problem
@@ -184,14 +200,12 @@ class FirefoxBidder(BrowserBidder):
         if not _on_site(url) or not match:
             raise BidSubmitError("unavailable", "Некорректная ссылка на проект.")
         project = match[1]
-        opened = await self._request("open", url=url)
+        opened = await self._ready("open", url=url)
         if opened["state"] != "opened":
             raise BidSubmitError("session", self._problem(opened["state"]) or _CHANGED)
         for _ in range(40):
             await asyncio.sleep(.5)
-            info = await self._request("status")
-            if info["state"] == "loading":
-                continue
+            info = await self._ready("status")
             if problem := self._problem(info["state"]):
                 raise BidSubmitError("session", problem)
             if info.get("project") != project:
@@ -207,7 +221,7 @@ class FirefoxBidder(BrowserBidder):
         if expires and time.time() >= expires:
             raise BidSubmitError("expired", "Проекту больше 72 часов.")
         ref = dict(project=project, currency=currency, key=secrets.token_hex(16))
-        result = await self._request("fill", **ref, values=[comment.strip(), amounts[currency], str(days)])
+        result = await self._ready("fill", **ref, values=[comment.strip(), amounts[currency], str(days)])
         if result["state"] != "filled":
             raise BidSubmitError("session", self._problem(result["state"]) or _CHANGED)
         return ref
@@ -241,7 +255,7 @@ class FirefoxBidder(BrowserBidder):
                 result = await self._request("submit", **ref)
             except BidSubmitError:
                 result = {"state": "unavailable"}
-            if result["state"] in ("changed", "challenge", "login", "outside"):
+            if result["state"] in ("changed", "challenge", "login", "outside", "loading"):
                 raise BidSubmitError("session", self._problem(result["state"]))
             for delay in (1, 3, 5):
                 await asyncio.sleep(delay)
