@@ -3,7 +3,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from app.browser import BidOrder, BidSubmitError, CLOUDFLARE_CHECK
 from app.browser.freelancehunt import _Remote
@@ -31,11 +31,13 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
             request.assert_awaited_once_with("status")
             self.assertTrue(self.bidder.signed_in())
 
-    async def test_challenge_revokes_confirmation_until_owner_checks_again(self):
+    @patch("app.browser.firefox.asyncio.sleep")
+    async def test_challenge_revokes_confirmation_until_owner_checks_again(self, sleep):
         with patch.object(self.bidder, "_request", AsyncMock(return_value={"state": "signed"})) as request:
             self.assertEqual(await self.bidder.check_session(), "")
             request.return_value = {"state": "challenge"}
             self.assertEqual(await self.bidder.check_session(), CLOUDFLARE_CHECK)
+            sleep.assert_awaited_once_with(60)
             self.assertFalse(self.bidder.signed_in())
             request.reset_mock()
             request.return_value = {"state": "signed"}
@@ -74,8 +76,8 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_done_keeps_the_same_screen_paused_and_retry_releases_it(self):
         self.bidder._remote = _Remote("password", [], None)
-        request = AsyncMock(side_effect=[{"state": "challenge"}, {"state": "signed"}])
-        with patch.object(self.bidder, "_request", request):
+        request = AsyncMock(side_effect=[{"state": "challenge"}, {"state": "challenge"}, {"state": "signed"}])
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep"):
             self.assertTrue(await self.bidder.resume_remote())
             self.assertTrue(self.bidder.remote_busy())
             self.assertEqual(await self.bidder.check_session(), CLOUDFLARE_CHECK)
@@ -97,12 +99,55 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_navigation_to_challenge_stops_before_fill(self):
         self.bidder._confirmed = True
-        request = AsyncMock(side_effect=[{"state": "opened"}, {"state": "challenge"}])
-        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()):
+        request = AsyncMock(side_effect=[{"state": "opened"}, {"state": "challenge"}, {"state": "challenge"}])
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep") as sleep:
             with self.assertRaisesRegex(BidSubmitError, "Cloudflare"):
                 await self.bidder.submit(self.order)
-            self.assertFalse(self.bidder.signed_in())
-            self.assertEqual([call.args[0] for call in request.await_args_list], ["open", "status"])
+        self.assertFalse(self.bidder.signed_in())
+        self.assertEqual(sleep.await_args_list, [call(.5), call(60)])
+        self.assertEqual([c.args[0] for c in request.await_args_list], ["open", "status", "status"])
+
+    async def test_short_challenge_resumes_only_after_passive_recheck(self):
+        signed = {"state": "signed", "project": "42.html", "currency": "USD"}
+        normal = [{"state": "opened"}, signed, {"state": "filled"}, {"state": "clicked"}]
+        ops = ["open", "status", "fill", "submit"]
+        for index, op in enumerate(ops):
+            with self.subTest(op=op):
+                self.bidder._confirmed = True
+                self.bidder._source.has_my_bid = AsyncMock(return_value=False)
+                responses = iter(normal[:index] + [{"state": "challenge"}, signed] + normal)
+                events = []
+
+                async def request(operation, **kwargs):
+                    events.append(operation)
+                    result = next(responses)
+                    if result["state"] == "clicked":
+                        self.bidder._source.has_my_bid.return_value = True
+                    return result
+
+                async def sleep(seconds):
+                    if seconds == 60:
+                        self.assertTrue(self.bidder._lock.locked())
+                        self.assertTrue(self.bidder.signed_in())
+                        events.append("wait")
+
+                with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", sleep):
+                    await self.bidder.submit(self.order)
+                self.assertEqual(events, ops[:index + 1] + ["wait", "status"] + ops)
+                self.assertTrue(self.bidder.signed_in())
+                self.assertEqual(self.bidder.sent_today(), index + 1)
+
+    async def test_changed_project_or_login_after_wait_stops_before_fill(self):
+        for state in ({"state": "signed", "project": "43.html"}, {"state": "login"}, {"state": "outside"}):
+            self.bidder._confirmed = True
+            request = AsyncMock(side_effect=[{"state": "opened"}, {"state": "challenge"}, state])
+            with self.subTest(state=state), patch.object(self.bidder, "_request", request), \
+                    patch("app.browser.firefox.asyncio.sleep"):
+                with self.assertRaises(BidSubmitError) as error:
+                    await self.bidder.submit(self.order)
+                self.assertNotEqual(str(error.exception), CLOUDFLARE_CHECK)
+                self.assertFalse(self.bidder.signed_in())
+                self.assertEqual(request.await_args_list[-1], call("status"))
 
     async def test_next_project_waits_for_previous_bid_to_finish_loading(self):
         self.bidder._confirmed = True
@@ -122,13 +167,14 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
                          ["42.html", "43.html"])
         self.assertEqual(self.bidder.sent_today(), 2)
 
-    async def test_loading_handoff_waits_but_challenge_still_stops(self):
-        request = AsyncMock(side_effect=[{"state": "loading"}, {"state": "signed"},
-                                         {"state": "loading"}, {"state": "challenge"}])
-        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()):
+    async def test_loading_during_challenge_recheck_waits_for_sign_in(self):
+        request = AsyncMock(side_effect=[{"state": "loading"}, {"state": "challenge"},
+                                         {"state": "loading"}, {"state": "signed"}])
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep") as sleep:
             self.assertEqual(await self.bidder.check_session(), "")
-            self.assertEqual(await self.bidder.check_session(), CLOUDFLARE_CHECK)
-            self.assertFalse(self.bidder.signed_in())
+        self.assertEqual(sleep.await_args_list, [call(.5), call(60), call(.5)])
+        self.assertEqual(request.await_args_list, [call("status")] * 4)
+        self.assertTrue(self.bidder.signed_in())
 
     async def test_slow_page_does_not_claim_login_failed_or_retry_submit(self):
         from app.telegram import formatting

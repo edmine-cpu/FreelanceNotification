@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from app.browser.freelancehunt import (
-    BidOrder, BidSubmitError, BrowserBidder, CLOUDFLARE_CHECK, REMOTE_PORT, _Remote,
+    BidOrder, BidSubmitError, BrowserBidder, CLOUDFLARE_CHECK, CLOUDFLARE_RECHECK_SECONDS, REMOTE_PORT, _Remote,
     _on_site, _plain, form_amount, site_limit,
 )
 from app.projects.age import can_bid
@@ -24,6 +24,14 @@ _CHANGED = "Вкладка или поля формы изменились. Пр
 _UNKNOWN = "Не удалось подтвердить отправку. Проверь свои ставки перед повтором."
 PAGE_LOADING = "Firefox ещё загружает страницу. Когда она откроется, нажми «Я прошёл, продолжай»."
 _LOAD_POLLS = 120
+
+
+class _Challenge(BidSubmitError):
+    """The extension explicitly stopped before clicking the submit button."""
+
+    def __init__(self, project=None):
+        super().__init__("session", CLOUDFLARE_CHECK)
+        self.project = project
 
 
 class FirefoxBidder(BrowserBidder):
@@ -97,12 +105,26 @@ class FirefoxBidder(BrowserBidder):
             await asyncio.sleep(.5)
         raise BidSubmitError("session", PAGE_LOADING)
 
+    def _expect(self, result, state, project=None):
+        if result["state"] == "challenge":
+            raise _Challenge(project)
+        if result["state"] != state:
+            raise BidSubmitError("session", self._problem(result["state"]) or _CHANGED)
+
+    async def _recheck_challenge(self):
+        # Keep the browser lock, but do not touch the tab until the minute is up.
+        await asyncio.sleep(CLOUDFLARE_RECHECK_SECONDS)
+        return await self._ready("status")
+
     async def check_session(self, *, background=False):
         async with self._lock, self._screen_lock:
             if background and (not self._confirmed or self.remote_busy()):
                 return _CONFIRM
             try:
-                problem = self._problem((await self._ready("status"))["state"])
+                info = await self._ready("status")
+                if info["state"] == "challenge":
+                    info = await self._recheck_challenge()
+                problem = self._problem(info["state"])
             except BidSubmitError as exc:
                 problem = str(exc)
             self._confirmed = not problem
@@ -201,13 +223,11 @@ class FirefoxBidder(BrowserBidder):
             raise BidSubmitError("unavailable", "Некорректная ссылка на проект.")
         project = match[1]
         opened = await self._ready("open", url=url)
-        if opened["state"] != "opened":
-            raise BidSubmitError("session", self._problem(opened["state"]) or _CHANGED)
+        self._expect(opened, "opened")
         for _ in range(40):
             await asyncio.sleep(.5)
             info = await self._ready("status")
-            if problem := self._problem(info["state"]):
-                raise BidSubmitError("session", problem)
+            self._expect(info, "signed", project)
             if info.get("project") != project:
                 raise BidSubmitError("session", _CHANGED)
             if limit := site_limit(info.get("limit") or ""):
@@ -222,41 +242,58 @@ class FirefoxBidder(BrowserBidder):
             raise BidSubmitError("expired", "Проекту больше 72 часов.")
         ref = dict(project=project, currency=currency, key=secrets.token_hex(16))
         result = await self._ready("fill", **ref, values=[comment.strip(), amounts[currency], str(days)])
-        if result["state"] != "filled":
-            raise BidSubmitError("session", self._problem(result["state"]) or _CHANGED)
+        self._expect(result, "filled", project)
         return ref
 
     async def _placed(self, ref, order):
         self._source.forget_my_bids()
         return await self._source.has_my_bid(ref["project"].removesuffix(".html"), order.published_ts or 0)
 
+    async def _prepare_and_click(self, order: BidOrder, dry_run_screenshot):
+        amounts = {}
+        for currency in {order.currency, "USD", *order.fx}:
+            with contextlib.suppress(BidSubmitError):
+                amounts[currency] = _plain(form_amount(order, currency))
+        ref = await self._fill(order.url, order.comment, order.days, amounts, None)
+        if dry_run_screenshot is not None:
+            dry_run_screenshot.write_bytes(await self._request("frame"))
+            return
+        if time.monotonic() < self._watch_until:
+            await asyncio.sleep(1.2)
+        try:
+            already = await self._placed(ref, order)
+        except Exception:
+            raise BidSubmitError("session", "Не удалось проверить уже отправленные ставки.") from None
+        if already:
+            raise BidSubmitError("unavailable", "На проекте уже есть твоя ставка.")
+        if order.published_ts is not None and not can_bid(order.published_ts):
+            raise BidSubmitError("expired", "Проекту больше 72 часов.")
+        # A navigation may interrupt the reply to the click. Never repeat it.
+        try:
+            result = await self._request("submit", **ref)
+        except BidSubmitError:
+            result = {"state": "unavailable"}
+        # page.js returns challenge only from its status check BEFORE the click.
+        if result["state"] == "challenge":
+            raise _Challenge(ref["project"])
+        if result["state"] in ("changed", "login", "outside", "loading"):
+            raise BidSubmitError("session", self._problem(result["state"]))
+        return ref
+
     async def _run(self, order: BidOrder, dry_run_screenshot):
         try:
-            amounts = {}
-            for currency in {order.currency, "USD", *order.fx}:
-                with contextlib.suppress(BidSubmitError):
-                    amounts[currency] = _plain(form_amount(order, currency))
-            ref = await self._fill(order.url, order.comment, order.days, amounts, None)
+            try:
+                ref = await self._prepare_and_click(order, dry_run_screenshot)
+            except _Challenge as exc:
+                info = await self._recheck_challenge()
+                self._expect(info, "signed")
+                if exc.project and info.get("project") != exc.project:
+                    raise BidSubmitError("session", _CHANGED)
+                # The extension clears its target on challenge. Bind it again
+                # and repeat the safety checks with a fresh form key.
+                ref = await self._prepare_and_click(order, dry_run_screenshot)
             if dry_run_screenshot is not None:
-                dry_run_screenshot.write_bytes(await self._request("frame"))
                 return
-            if time.monotonic() < self._watch_until:
-                await asyncio.sleep(1.2)
-            try:
-                already = await self._placed(ref, order)
-            except Exception:
-                raise BidSubmitError("session", "Не удалось проверить уже отправленные ставки.") from None
-            if already:
-                raise BidSubmitError("unavailable", "На проекте уже есть твоя ставка.")
-            if order.published_ts is not None and not can_bid(order.published_ts):
-                raise BidSubmitError("expired", "Проекту больше 72 часов.")
-            # A navigation may interrupt the reply to the click. Never repeat it.
-            try:
-                result = await self._request("submit", **ref)
-            except BidSubmitError:
-                result = {"state": "unavailable"}
-            if result["state"] in ("changed", "challenge", "login", "outside", "loading"):
-                raise BidSubmitError("session", self._problem(result["state"]))
             for delay in (1, 3, 5):
                 await asyncio.sleep(delay)
                 with contextlib.suppress(Exception):

@@ -70,6 +70,7 @@ REMOTE_MINUTES = 15
 _NOVNC = "/usr/share/novnc"
 # What the browser met when Freelancehunt answered with the Cloudflare check.
 CLOUDFLARE_CHECK = "Freelancehunt показал проверку Cloudflare."
+CLOUDFLARE_RECHECK_SECONDS = 60
 _REMOTE_BUSY = "Сейчас открыт браузер для проверки, отклик отправлю после неё."
 
 
@@ -664,10 +665,16 @@ class BrowserBidder:
             await page.screenshot(path=str(self._profile.parent / "last_error.png"))
 
     async def _check_page(self, page, response=None) -> None:
-        if not _on_site(page.url):
-            raise BidSubmitError("session", "Открой Freelancehunt в этой вкладке и войди в свой аккаунт.")
-        if (response and response.headers.get("cf-mitigated") == "challenge") or await _challenge(page):
-            raise BidSubmitError("session", CLOUDFLARE_CHECK)
+        for attempt in range(2):
+            if not _on_site(page.url):
+                raise BidSubmitError("session", "Открой Freelancehunt в этой вкладке и войди в свой аккаунт.")
+            if not ((response and response.headers.get("cf-mitigated") == "challenge") or await _challenge(page)):
+                break
+            if attempt:
+                raise BidSubmitError("session", CLOUDFLARE_CHECK)
+            # Leave the tab alone. The initial HTTP response is stale after the wait.
+            await asyncio.sleep(CLOUDFLARE_RECHECK_SECONDS)
+            response = None
         if response and response.status in (403, 503):
             raise BidSubmitError("session", f"Сайт вернул HTTP {response.status}. Проверь открытую вкладку.")
         if "/login" in page.url or await page.locator("input[type=password]:visible").count():
