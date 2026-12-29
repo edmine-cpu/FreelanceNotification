@@ -1,11 +1,11 @@
 from .bid_generator import BidGenerator, BidGenerationError
-from .client import AnthropicClient
+from .client import ClaudeCodeClient
 from .screener import OrderScreener, ScreenResult
 
 __all__ = [
     "BidGenerator",
     "BidGenerationError",
-    "AnthropicClient",
+    "ClaudeCodeClient",
     "OrderScreener",
     "ScreenResult",
 ]

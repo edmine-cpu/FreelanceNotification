@@ -24,14 +24,14 @@ def is_filtered(settings: Settings) -> bool:
 
 def main_view(settings: Settings, *, active: bool = True, pause_until: float | None = None,
               muted: int = 0, pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
-              manual_today: int | None = None, todo: int | None = None, balance: dict | None = None,
+              manual_today: int | None = None, todo: int | None = None, ai_problem: str = "",
               updated: float | None = None) -> View:
     owner = ai_allowed(settings.ai_user_id)
     text = formatting.format_main(
         categories=len(settings.categories), muted=muted, active=active, pause_until=pause_until,
         pilot=pilot if owner else None, sent_today=sent_today if owner else None,
         manual_today=manual_today if owner else None,
-        todo=todo if owner else None, ai_on=settings.ai_active, balance=balance if owner else None,
+        todo=todo if owner else None, ai_on=settings.ai_active, ai_problem=ai_problem if owner else "",
         updated=updated, tz=settings.ai_cost_timezone,
     )
     return text, keyboards.main_keyboard(owner=owner, active=active, todo=todo,

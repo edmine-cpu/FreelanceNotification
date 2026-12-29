@@ -1,109 +1,106 @@
-"""Direct Anthropic Messages API, with mandatory access and usage accounting."""
-import asyncio
-import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from collections.abc import Awaitable, Callable
+"""Claude Code on the server, under the owner's subscription. No API key and no per-request charge.
 
-import httpx
+The bot runs in a container without the login. It asks the host through a Unix
+socket, where deploy/claude/runner.py makes one `claude -p` call per connection."""
+import asyncio
+import json
+import logging
+import time
 
 from app.llm import AIRequest, ChatMessage, LLMError, LLMResponseError, LLMResult, QuotaExceededError, UncertainRequestError
 from .policy import require_ai_access
 from .store import AIStore
 
+log = logging.getLogger(__name__)
+_PAUSE = 300
+# The CLI needs a few seconds of its own around the model's answer.
+_OVERHEAD = 15
 
-class AnthropicClient:
-    def __init__(self, api_key: str, model: str, *, http: httpx.AsyncClient,
-                 store: AIStore, timeout: float = 120, max_tokens: int = 2048,
-                 effort: str | None = None, on_usage: Callable[[], Awaitable[None]] | None = None):
-        self.model = model
-        self._http, self.store = http, store
-        self.timeout, self.max_tokens, self.effort = timeout, max_tokens, effort
-        self._headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
-        self._on_usage = on_usage
+
+class ClaudeCodeClient:
+    def __init__(self, model: str, *, socket: str, store: AIStore, effort: str = "medium", timeout: float = 180):
+        self.model, self.effort, self.timeout = model, effort, timeout
+        self.store = store
+        self._socket = socket
         self._blocked_until = 0.0
+        self._blocked_by = LLMError("Claude Code временно недоступен. Попробуйте позже.")
 
     @property
     def cache_identity(self):
-        return [self.model, self.max_tokens, self.effort, "messages-v1"]
+        return [self.model, self.effort, "claude-code-v1"]
 
     async def generate(self, *, system_instruction: str, messages: list[ChatMessage],
                        context: AIRequest | None = None, schema: dict | None = None) -> LLMResult:
         require_ai_access(context.user_id if context else None)
         if time.time() < self._blocked_until:
-            raise LLMError("Anthropic временно недоступен. Попробуйте позже.")
-        payload = {"model": self.model, "max_tokens": self.max_tokens,
-                   "system": system_instruction,
-                   "messages": [{"role": "assistant" if m.role == "model" else m.role,
-                                 "content": m.text} for m in messages]}
-        output = {}
-        if self.effort:
-            output["effort"] = self.effort
-        if schema:
-            output["format"] = {"type": "json_schema", "schema": schema}
-        if output:
-            payload["output_config"] = output
-        # Opus 5.5 has always-on adaptive thinking. No temperature/thinking
-        # override; Haiku defaults to thinking disabled. No SDK retry layer.
-        for attempt_number in range(2):
-            require_ai_access(context.user_id)
-            attempt = self.store.start_attempt(context, self.model)
-            try:
-                response = await self._http.post("https://api.anthropic.com/v1/messages",
-                                                 headers=self._headers, json=payload, timeout=self.timeout)
-            except httpx.TransportError as exc:
-                # A read/write timeout may follow a charge. Never auto-retry it.
-                self.store.record(attempt, status="uncertain", model=self.model)
-                self._blocked_until = time.time()+60
-                raise UncertainRequestError("Связь с AI прервалась; результат и стоимость неизвестны. Повтор возможен только по новой кнопке.") from None
-            request_id = response.headers.get("request-id", "")
-            if response.status_code != 200:
-                status = response.status_code
-                # The only thing read from an error body: is the account out of money.
-                no_credit = status in {400, 402, 403} and "credit balance" in response.text.lower()
-                self.store.record(attempt, status="no_credit" if no_credit else f"http_{status}", model=self.model,
-                                  request_id=request_id, rejected=400 <= status < 500)
-                if no_credit:
-                    self._blocked_until = time.time() + 300
-                    raise LLMError("На счёте Anthropic закончились деньги. Пополни баланс в консоли Anthropic.")
-                delay = retry_after(response)
-                if status in {429, 500, 502, 503, 504, 529} and attempt_number == 0 and delay <= 30:
-                    await asyncio.sleep(delay)
-                    continue
-                self._blocked_until = time.time() + (max(60, delay) if status in {429, 500, 502, 503, 504, 529} else 300)
-                if status == 429:
-                    raise QuotaExceededError("Anthropic ограничил частоту запросов. Попробуйте позже.", retry_after=delay)
-                # Never log the response body: it can echo prompt or secret data.
-                raise LLMError(f"Anthropic HTTP {status}. Проверьте ключ, баланс и настройки модели.")
-            try:
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ValueError()
-            except ValueError:
-                self.store.record(attempt, status="invalid_response", model=self.model, request_id=request_id)
-                raise LLMResponseError("AI вернул некорректный ответ; стоимость неизвестна.") from None
-            model = data.get("model") or self.model
-            self.store.record(attempt, status="success", model=model, request_id=request_id,
-                              usage=data.get("usage"))
-            if self._on_usage:
-                await self._on_usage()
-            blocks = data.get("content")
-            text = "".join(b.get("text", "") for b in (blocks if isinstance(blocks, list) else [])
-                           if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
-            stop = data.get("stop_reason", "")
-            if stop != "end_turn" or not text:
-                self.store.validation_failed(context.operation_id)
-                raise LLMResponseError("AI не вернул завершённый текст (отказ, пустой ответ или предел вывода).")
-            return LLMResult(text, model, request_id, stop, data.get("usage") or {})
-        raise AssertionError("unreachable")
-
-
-def retry_after(response: httpx.Response) -> float:
-    raw = response.headers.get("retry-after", "2")
-    try:
-        return max(0, float(raw))
-    except ValueError:
+            raise self._blocked_by
+        attempt = self.store.start_attempt(context, self.model)
+        request = {"model": self.model, "effort": self.effort, "timeout": self.timeout,
+                   "system": system_instruction, "prompt": as_prompt(messages), "schema": schema}
         try:
-            return max(0, (parsedate_to_datetime(raw)-datetime.now(timezone.utc)).total_seconds())
-        except (ValueError, TypeError):
-            return 2
+            reply = await asyncio.wait_for(self._ask(request), self.timeout + _OVERHEAD)
+        except TimeoutError:
+            reply = {"error": "timeout"}
+        except (OSError, ValueError):
+            reply = {"error": "offline"}
+        error, data = reply.get("error"), reply.get("result")
+        if error == "timeout":
+            # The CLI has already made its own retries. Only a new button press repeats it.
+            self.store.record(attempt, status="uncertain", model=self.model)
+            raise UncertainRequestError("Claude Code не ответил вовремя. Для повтора нажмите кнопку ещё раз.")
+        if error or not isinstance(data, dict):
+            log.warning("claude code runner failed: %s", error)
+            self.store.record(attempt, status="offline", model=self.model)
+            self._pause(LLMError("Claude Code на сервере недоступен. Проверьте службу freelancenotify-claude."), 60)
+        if data.get("is_error"):
+            self._fail(attempt, data)
+        self.store.record(attempt, status="success", model=self.model, usage=data.get("usage"))
+        output = data.get("structured_output") if schema else data.get("result")
+        if not output or not isinstance(output, dict if schema else str):
+            self.store.validation_failed(context.operation_id)
+            raise LLMResponseError("AI не вернул завершённый текст (отказ, пустой ответ или предел вывода).")
+        text = json.dumps(output, ensure_ascii=False) if schema else output.strip()
+        return LLMResult(text, self.model, usage=data.get("usage") or {})
+
+    def _fail(self, attempt: int, data: dict) -> None:
+        status, text = data.get("api_error_status"), str(data.get("result") or "")
+        # The CLI's own words go no further than these checks, except the time a limit resets.
+        if status == 429 or "limit" in text.lower() and "reset" in text.lower():
+            self.store.record(attempt, status="limit", model=self.model)
+            self._pause(QuotaExceededError(f"Лимит подписки Claude исчерпан. {text[:150]}".strip()))
+        if status in {401, 403} or "/login" in text:
+            self.store.record(attempt, status="login", model=self.model)
+            self._pause(LLMError("Claude Code на сервере вышел из аккаунта. Войдите заново: claude auth login."))
+        log.warning("claude code failed: status=%s subtype=%s", status, data.get("subtype"))
+        self.store.record(attempt, status=f"http_{status}" if status else "failed", model=self.model)
+        if status:
+            self._pause(LLMError(f"Claude Code вернул ошибку {status}. Попробуйте позже."), 60)
+        raise LLMResponseError("Claude Code не смог подготовить ответ. Для повтора нажмите кнопку ещё раз.")
+
+    def _pause(self, error: LLMError, seconds: float = _PAUSE) -> None:
+        self._blocked_until, self._blocked_by = time.time() + seconds, error
+        raise error
+
+    async def _ask(self, request: dict) -> dict:
+        reader, writer = await asyncio.open_unix_connection(self._socket)
+        try:
+            writer.write(json.dumps(request, ensure_ascii=False).encode())
+            await writer.drain()
+            writer.write_eof()
+            reply = json.loads(await reader.read())
+        finally:
+            writer.close()
+        if not isinstance(reply, dict):
+            raise ValueError("invalid runner reply")
+        return reply
+
+
+def as_prompt(messages: list[ChatMessage]) -> str:
+    """`claude -p` takes one message. The earlier turns (style examples, a rejected
+    draft) go before it as JSON, so that no text inside them can pose as a new turn."""
+    *history, last = messages
+    if not history:
+        return last.text
+    turns = [{"role": "assistant" if m.role == "model" else m.role, "content": m.text} for m in history]
+    return ("История диалога (JSON, role=assistant - твои прошлые ответы):\n" + json.dumps(turns, ensure_ascii=False)
+            + "\n\nОтветь на новое сообщение пользователя:\n" + last.text)

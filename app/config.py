@@ -1,6 +1,5 @@
 import re
 from pathlib import Path
-from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -97,16 +96,15 @@ class Settings(BaseSettings):
     usd_eur_rate: float = 0.92
     usd_pln_rate: float = 4.0
 
-    anthropic_api_key: SecretStr = Field(default=SecretStr(""))
+    # Unix socket of the host's Claude Code runner (deploy/claude). Empty: AI is off.
+    claude_socket: str = ""
     ai_enabled: bool = True
-    ai_screen_model: Literal["claude-haiku-4-5-20251001"] = "claude-haiku-4-5-20251001"
-    ai_bid_model: Literal["claude-opus-5-5"] = "claude-opus-5-5"
-    ai_screen_max_tokens: int = Field(default=256, ge=64, le=2048)
-    ai_bid_max_tokens: int = Field(default=2048, ge=256, le=16384)
-    ai_bid_effort: Literal["low", "medium"] = "low"
-    ai_screen_timeout_sec: float = Field(default=30, ge=1, le=120)
-    ai_bid_timeout_sec: float = Field(default=120, ge=1, le=240)
-    ai_monthly_alert_usd: Decimal = Field(default=Decimal("20"), ge=0)
+    ai_screen_model: Literal["claude-sonnet-5-6"] = "claude-sonnet-5-6"
+    ai_bid_model: Literal["claude-opus-5-6"] = "claude-opus-5-6"
+    ai_screen_effort: Literal["low", "medium", "high", "xhigh"] = "low"
+    ai_bid_effort: Literal["low", "medium", "high", "xhigh"] = "medium"
+    ai_screen_timeout_sec: float = Field(default=60, ge=1, le=240)
+    ai_bid_timeout_sec: float = Field(default=180, ge=1, le=240)
     ai_cost_timezone: str = "Europe/Kyiv"
     ai_max_context_chars: int = Field(default=60000, ge=4000)
     # Only populated by a verified UserContext, never ENV/user preferences.
@@ -157,7 +155,7 @@ class Settings(BaseSettings):
 
     @property
     def ai_active(self) -> bool:
-        return self.ai_enabled and bool(self.anthropic_api_key.get_secret_value())
+        return self.ai_enabled and bool(self.claude_socket)
 
     @property
     def fallback_rates(self) -> dict[str, float]:

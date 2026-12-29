@@ -14,12 +14,11 @@ from zoneinfo import ZoneInfo
 from app.llm import AIRequest
 from .policy import require_ai_access
 
-PRICE_VERSION = "anthropic-standard-global-2026-09-28"
-# USD / million: uncached input, output (includes thinking), 5m, 1h, read.
-PRICES = {
-    "claude-haiku-4-5-20251001": ("1", "5", "1.25", "2", "0.10"),
-    "claude-opus-5-5": ("4", "20", "5", "8", "0.20"),
-}
+# Requests go through the owner's Claude Code subscription, so none has a price.
+# Older rows keep the dollars the direct API charged for them.
+PRICE_VERSION = "claude-code-subscription"
+# Failures the owner has to know about: they stop the filter and the bids.
+PROBLEMS = ("limit", "login", "offline")
 
 
 def fingerprint(*values) -> str:
@@ -27,25 +26,14 @@ def fingerprint(*values) -> str:
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def usage_cost(model: str, usage: dict) -> tuple[dict, Decimal | None]:
-    def number(name, source=usage):
-        value = source.get(name, 0)
+def usage_tokens(usage: dict) -> dict:
+    def number(name):
+        value = usage.get(name, 0)
         if type(value) is not int or value < 0:
             raise ValueError("invalid usage")
         return value
-    tokens = {"input": number("input_tokens"), "output": number("output_tokens"),
-              "read": number("cache_read_input_tokens")}
-    created = number("cache_creation_input_tokens")
-    details = usage.get("cache_creation") or {}
-    tokens["write1h"] = number("ephemeral_1h_input_tokens", details)
-    tokens["write5m"] = number("ephemeral_5m_input_tokens", details) if details else created
-    if tokens["write5m"] + tokens["write1h"] != created:
-        raise ValueError("inconsistent cache usage")
-    if model not in PRICES or "input_tokens" not in usage or "output_tokens" not in usage:
-        return tokens, None
-    prices = map(Decimal, PRICES[model])
-    counts = (tokens[k] for k in ("input", "output", "write5m", "write1h", "read"))
-    return tokens, sum((p * n for p, n in zip(prices, counts)), Decimal(0)) / 1_000_000
+    return {"input": number("input_tokens"), "output": number("output_tokens"),
+            "read": number("cache_read_input_tokens"), "write": number("cache_creation_input_tokens")}
 
 
 class AIStore:
@@ -71,9 +59,6 @@ class AIStore:
             project_id TEXT NOT NULL, purpose TEXT NOT NULL, model TEXT NOT NULL,
             created REAL NOT NULL, status TEXT NOT NULL, request_id TEXT,
             tokens TEXT, cost TEXT, price_version TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS alerts (
-            month TEXT NOT NULL, threshold TEXT NOT NULL, level INTEGER NOT NULL,
-            PRIMARY KEY(month, threshold, level));
           CREATE TABLE IF NOT EXISTS correction_events (user_id INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(user_id,event));
           CREATE TABLE IF NOT EXISTS revisions (
             id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, origin TEXT NOT NULL,
@@ -243,16 +228,16 @@ class AIStore:
                model, time.time(), PRICE_VERSION))
             return cursor.lastrowid
 
-    def record(self, attempt: int, *, status: str, model: str, request_id="", usage=None, rejected=False):
-        tokens, cost = {}, Decimal(0) if rejected else None
+    def record(self, attempt: int, *, status: str, model: str, request_id="", usage=None):
+        tokens = {}
         if usage is not None:
             try:
-                tokens, cost = usage_cost(model, usage)
+                tokens = usage_tokens(usage)
             except (ValueError, TypeError, AttributeError):
                 status = "invalid_usage"
         with self.db:
-            self.db.execute("UPDATE usage SET status=?,model=?,request_id=?,tokens=?,cost=? WHERE id=?",
-                            (status, model, request_id, json.dumps(tokens), str(cost) if cost is not None else None, attempt))
+            self.db.execute("UPDATE usage SET status=?,model=?,request_id=?,tokens=?,cost='0' WHERE id=?",
+                            (status, model, request_id, json.dumps(tokens), attempt))
 
     def validation_failed(self, operation_id):
         with self.db:
@@ -260,7 +245,7 @@ class AIStore:
 
     def cache_hit(self, context: AIRequest, model: str):
         attempt = self.start_attempt(context, model)
-        self.record(attempt, status="local_cache", model=model, rejected=True)
+        self.record(attempt, status="local_cache", model=model)
 
     def report(self, user_id: int, tz: str, now: datetime | None = None) -> str:
         require_ai_access(user_id)
@@ -268,57 +253,34 @@ class AIStore:
         now = (now or datetime.now(timezone.utc)).astimezone(zone)
         day = now.replace(hour=0, minute=0, second=0, microsecond=0)
         rows = self.db.execute("SELECT * FROM usage WHERE user_id=? AND created<=?", (user_id, now.timestamp())).fetchall()
-        lines = [f"Расходы AI · {tz}"]
+        lines = [f"Запросы к ИИ · {tz}"]
         for name, start in (("Сегодня", day), ("Последние 7 дней", day-timedelta(days=6)),
                             ("Текущий месяц", day.replace(day=1))):
             period = [r for r in rows if r["created"] >= start.timestamp()]
-            total = sum((Decimal(r["cost"]) for r in period if r["cost"] is not None), Decimal(0))
-            unknown = sum(r["cost"] is None for r in period)
+            unknown = sum(r["status"] == "uncertain" for r in period)
             hits = sum(r["status"] == "local_cache" for r in period)
-            lines.append(f"\n{name}: ${total:.6f}; кеш: {hits}; неопределённых попыток: {unknown}")
-            groups = sorted({(r["model"], r["purpose"]) for r in period if r["status"] != "local_cache"})
-            for model, purpose in groups:
-                group = [r for r in period if r["model"] == model and r["purpose"] == purpose and r["status"] != "local_cache"]
-                value = sum((Decimal(r["cost"]) for r in group if r["cost"] is not None), Decimal(0))
+            real = [r for r in period if r["status"] != "local_cache"]
+            lines.append(f"\n{name}: {len(real)}; из кеша: {hits}; без ответа: {unknown}")
+            for model, purpose in sorted({(r["model"], r["purpose"]) for r in real}):
+                group = [r for r in real if r["model"] == model and r["purpose"] == purpose]
+                tokens = [json.loads(r["tokens"] or "{}") for r in group]
+                output = sum(t.get("output", 0) for t in tokens)
+                read = sum(sum(t.values()) for t in tokens) - output
                 count = len({r["operation_id"] for r in group})
-                lines.append(f"{model} · {purpose}: {count} операций, ${value:.6f}")
-        lines.append("\nУчтённый расход этого бота, без налогов и сторонних операций. Денежный порог не останавливает AI.")
+                lines.append(f"{model} · {purpose}: {count} операций, токены {read} → {output}")
+            # Before the subscription every request was charged by the API.
+            total = sum((Decimal(r["cost"]) for r in period if r["cost"] is not None), Decimal(0))
+            if total:
+                lines.append(f"Списано через API до перехода на подписку: ${total:.2f}")
+        lines.append("\nРаботает через Claude Code по подписке: за запросы деньги не списываются, "
+                     "они расходуют общие лимиты подписки.")
         return "\n".join(lines)
 
-    def spent_since(self, since: float) -> Decimal:
-        """What this bot's requests cost from that moment on, for every user of the key."""
-        rows = self.db.execute("SELECT cost FROM usage WHERE created>=? AND cost IS NOT NULL", (since,)).fetchall()
-        return sum((Decimal(row[0]) for row in rows), Decimal(0))
-
-    def out_of_credit(self, since: float = 0) -> bool:
-        """The latest real request (after `since`) was refused because the account has no money."""
-        row = self.db.execute(
-            "SELECT status FROM usage WHERE status NOT IN ('local_cache','uncertain') AND created>=? "
-            "ORDER BY id DESC LIMIT 1", (since,)).fetchone()
-        return bool(row and row[0] == "no_credit")
-
-    def claim_alerts(self, user_id: int, threshold: Decimal, tz: str, now: datetime | None = None):
-        require_ai_access(user_id)
-        if threshold <= 0:
-            return []
-        now = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz))
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        month = now.strftime("%Y-%m")
-        alerts = []
-        with self.db:
-            rows = self.db.execute("SELECT cost FROM usage WHERE user_id=? AND created>=? AND created<=? AND cost IS NOT NULL",
-                                   (user_id, start.timestamp(), now.timestamp())).fetchall()
-            total = sum((Decimal(r[0]) for r in rows), Decimal(0))
-            for level in (80, 100):
-                if total >= threshold * Decimal(level) / 100:
-                    cursor = self.db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?)", (month, str(threshold), level))
-                    if cursor.rowcount:
-                        alerts.append((month, str(threshold), level, total))
-        return alerts
-
-    def release_alert(self, month, threshold, level):
-        with self.db:
-            self.db.execute("DELETE FROM alerts WHERE month=? AND threshold=? AND level=?", (month, threshold, level))
+    def last_problem(self) -> str:
+        """Why the latest real request failed, if only the owner can fix it or wait it out."""
+        row = self.db.execute("SELECT status FROM usage WHERE status NOT IN ('local_cache','uncertain') "
+                              "ORDER BY id DESC LIMIT 1").fetchone()
+        return row[0] if row and row[0] in PROBLEMS else ""
 
     def revision(self, user_id, operation_id):
         require_ai_access(user_id)

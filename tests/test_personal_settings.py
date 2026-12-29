@@ -4,7 +4,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from pydantic import SecretStr
 
 from app.config import Settings
 from app.projects import Project
@@ -245,7 +244,7 @@ class PersonalHandlersTest(unittest.IsolatedAsyncioTestCase):
     async def test_public_user_history_does_not_use_legacy_ai_filter(self):
         settings = settings_for()
         settings.ai_enabled = True
-        settings = settings.model_copy(update={"anthropic_api_key": SecretStr("token"), "primary_filter_enabled": False})
+        settings = settings.model_copy(update={"claude_socket": "/run/test.sock", "primary_filter_enabled": False})
         store = SimpleNamespace(recent_projects=AsyncMock(return_value=[project_for(180)]), passed_ids=AsyncMock())
         callback = callback_for("list:all:0")
         await callbacks.handle_list_page(callback, settings, store)

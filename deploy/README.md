@@ -91,6 +91,24 @@ docker compose --project-name freelancenotifycation \
   up -d --no-build --pull never bot
 ```
 
+## Claude Code для оценки и ставок
+
+Бот не обращается к API. На хосте systemd-сокет `freelancenotify-claude.socket` запускает
+`runner.py` от пользователя `codex-video`, под его входом в подписку Claude. Контейнер видит
+только сокет `/run/freelancenotify-claude/claude.sock`.
+
+Сокет нужен до запуска контейнера. Автодеплой его не обновляет: после изменения файлов
+в `deploy/claude/` повтори установку от root.
+
+```sh
+sh deploy/claude/install.sh
+systemctl status freelancenotify-claude.socket
+journalctl -u 'freelancenotify-claude@*' -n 50 --no-pager
+```
+
+Если бот пишет, что Claude Code вышел из аккаунта, владелец входит заново в своём терминале
+на сервере под `codex-video`: `claude auth login --claudeai`. Перезапуск бота не нужен.
+
 ## Автоотклик через браузер
 
 Для проектов с решением проверки «core» бот генерирует отклик. Если в нём нет пропусков

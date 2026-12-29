@@ -7,24 +7,22 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 from aiogram import Bot
 from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, User
 
 from app.ai import BidGenerator
-from app.ai.client import AnthropicClient
 from app.ai.policy import AI_OWNER_ID
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.store import AIStore
 from app.config import Settings
+from app.llm import AIRequest
 from app.storage.users import UserRegistry
 from app.telegram.bot import COMMANDS, OWNER_COMMANDS, build_dispatcher
-from test_anthropic_client import response
+from test_claude_client import FakeClaude, response
 from test_dispatcher_flow import RecordingSession
 from functools import partial
 from test_public_notifier import project as sample_project
@@ -61,7 +59,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.settings = Settings(_env_file=None, telegram_bot_token="123456:ABC", freelancehunt_token="test",
-                                 anthropic_api_key="test", state_file=root / "state.json", skill_ids="180,99")
+                                 claude_socket="/run/test.sock", state_file=root / "state.json", skill_ids="180,99")
         self.registry = UserRegistry(self.settings)
         self.owner = await self.registry.get(AI_OWNER_ID)
         self.other = await self.registry.get(SUBSCRIBER)
@@ -74,15 +72,12 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
         self.store = AIStore(root / "ai.sqlite3")
         self.addCleanup(self.store.close)
 
-        async def transport(request):
-            payload = json.loads(request.content)
+        def transport(request):
             data = {"prose": "Сделаю быстро & аккуратно, если a < b"}
-            if "scope_tier" in payload["output_config"]["format"]["schema"]["properties"]:
+            if "scope_tier" in request["schema"]["properties"]:
                 data["scope_tier"] = "8"
             return response(json.dumps(data, ensure_ascii=False))
-        self.http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
-        self.addAsyncCleanup(self.http.aclose)
-        client = AnthropicClient("test", "claude-opus-5-5", http=self.http, store=self.store, effort="low")
+        client = FakeClaude(transport, self.store)
         generator = BidGenerator(
             client, user_id=AI_OWNER_ID, ai_store=self.store,
             quote_store=AtomicQuoteStore(self.owner.quote_path), system_prompt_path=self.owner.system_prompt_path,
@@ -179,7 +174,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
             "tap ap:pause", "tap ap:pause:60", "tap ap", "tap ap:resume", "tap ap:unblock", "say /autopilot",
             # bids
             "tap bids", "tap bids:stats", "tap bids:cost", "tap todo:0", "say /todo", "say /bid_stats",
-            "say /ai_usage", "tap bids:bal", "say много", "say $25,5", "tap bids:bal", "tap bids:cost",
+            "say /ai_usage", "tap bids:cost",
             "tap start", "tap bulk", "tap todo:0", "tap bulk:stop",
             # pause
             "tap pause", "tap pause:180", "tap start", "tap resume", "say /pause", "say /stop", "tap resume",
@@ -187,7 +182,7 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
             "tap settings", "tap settings:profile", "tap settings:notifications", "tap settings:toggle_mute:180",
             "tap settings:edit_name:180", "tap settings:remove_category:180", "tap settings:system_prompt",
             "tap settings:prompt_json", "tap settings:cases", "tap settings:add_category", "tap ai_usage",
-            "tap noop", "tap hide",
+            "tap bids:bal", "tap noop", "tap hide",
         ])
         prefs = await self.owner.store.prefs()
         self.assertEqual((prefs["autopilot_mode"], prefs["autopilot_limit"], prefs["autopilot_maybe"]),
@@ -196,20 +191,17 @@ class InterfaceWalkTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("autopilot_off_skills", prefs)
         self.assertTrue(await self.owner.store.is_active())
         self.assertEqual(await self.owner.store.skill_ids([]), [180, 99, 22])
-        self.assertEqual(prefs["api_balance"], "25.50")
 
-    async def test_balance_is_entered_once_and_shown_on_the_main_screen(self):
-        requests = await self.feed(AI_OWNER_ID, text="/menu")
-        self.assertIn("Баланс API: <b>не указан</b>", requests[0].text)
-        await self.walk(AI_OWNER_ID, ["tap bids:bal", "say 10"])
-        await self.walk(AI_OWNER_ID, ["tap gen:42"])  # one paid request: 100 in, 50 out on claude-opus-5-5
-        requests = await self.feed(AI_OWNER_ID, callback="start")
-        self.assertIn("Баланс API: <b>≈ $10.00</b>", requests[0].text)
-        self.assertEqual(self.store.spent_since(0), Decimal("0.0014"))
+    async def test_usage_screen_and_a_claude_problem_on_the_main_screen(self):
+        await self.walk(AI_OWNER_ID, ["tap gen:42"])
         requests = await self.feed(AI_OWNER_ID, callback="bids:cost")
-        self.assertIn("Указан $10.00", requests[0].text)
-        await self.walk(AI_OWNER_ID, ["tap bids:bal:clear"])
-        self.assertNotIn("api_balance", await self.owner.store.prefs())
+        self.assertIn("claude-opus-5-6 · bid: 1 операций", requests[0].text)
+        requests = await self.feed(AI_OWNER_ID, callback="start")
+        self.assertNotIn("Claude", requests[0].text)
+        attempt = self.store.start_attempt(AIRequest(AI_OWNER_ID, "43", "screen", "limited"), "claude-sonnet-5-6")
+        self.store.record(attempt, status="limit", model="claude-sonnet-5-6")
+        requests = await self.feed(AI_OWNER_ID, callback="start")
+        self.assertIn("Лимит подписки Claude исчерпан", requests[0].text)
 
     async def test_one_button_bids_on_every_project_without_a_bid(self):
         from app.telegram.handlers import ai_actions

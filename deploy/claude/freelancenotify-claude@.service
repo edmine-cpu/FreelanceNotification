@@ -1,0 +1,17 @@
+[Unit]
+Description=One Claude Code call of the Freelancehunt Telegram bot
+CollectMode=inactive-or-failed
+
+[Service]
+User=codex-video
+Environment=HOME=/home/codex-video PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
+ExecStart=/usr/bin/python3 -I /usr/local/lib/freelancenotify-claude/runner.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=270
+MemoryMax=2G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077

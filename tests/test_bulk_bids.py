@@ -5,15 +5,11 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 
 from app.ai import BidGenerationError
-from app.ai.client import AnthropicClient
 from app.ai.policy import AI_OWNER_ID
-from app.ai.store import AIStore
 from app.browser import BidSubmitError, BrowserBidder, bid_gap, order_from_bid, order_problem
 from app.browser.freelancehunt import BidOrder
-from app.llm import AIRequest, ChatMessage, LLMError
 from app.projects import Project
 from app.telegram import formatting
 from app.telegram.handlers import ai_actions, common
@@ -149,60 +145,6 @@ class BulkRunTests(unittest.IsolatedAsyncioTestCase):
         summary = await self.run_bulk([project(1), project(2)], [bid(), bid()], submit=AsyncMock(side_effect=submit))
         self.assertEqual(self.bidder.submit.await_count, 1)
         self.assertIn("ты нажал «Остановить»", summary)
-
-
-class BalanceTests(unittest.IsolatedAsyncioTestCase):
-    def test_balance_is_what_was_entered_minus_what_the_bot_spent(self):
-        store = AIStore()
-        self.addCleanup(store.close)
-        context = AIRequest(AI_OWNER_ID, "42", "bid", "op")
-        usage = {"input_tokens": 1_000_000, "output_tokens": 100_000}
-        store.record(store.start_attempt(context, "claude-opus-5-5"), status="success", model="claude-opus-5-5", usage=usage)
-        self.assertEqual(store.spent_since(0), Decimal("6"))
-        self.assertEqual(common.balance_info({}, store), {"left": None, "empty": False})
-        info = common.balance_info({"api_balance": "10", "api_balance_at": 0}, store)
-        self.assertEqual((info["left"], info["empty"]), (Decimal("4"), False))
-        self.assertEqual(formatting.balance_text(info), "≈ $4.00")
-        low = common.balance_info({"api_balance": "6.5", "api_balance_at": 0}, store)
-        self.assertEqual(formatting.balance_text(low), "≈ $0.50 · мало")
-        later = common.balance_info({"api_balance": "10", "api_balance_at": 4_000_000_000}, store)
-        self.assertEqual(later["left"], Decimal("10"))
-        self.assertIsNone(common.balance_info({}, None))
-
-    async def test_out_of_money_is_told_apart_and_shown(self):
-        store = AIStore()
-        self.addCleanup(store.close)
-        body = {"type": "error", "error": {"type": "invalid_request_error",
-                                           "message": "Your credit balance is too low to access the Anthropic API."}}
-        replies = [httpx.Response(400, json=body), httpx.Response(400, json={"error": {"message": "bad schema"}})]
-        http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: replies.pop(0)))
-        self.addAsyncCleanup(http.aclose)
-        client = AnthropicClient("fake", "claude-opus-5-5", http=http, store=store)
-        with self.assertRaises(LLMError) as raised:
-            await client.generate(system_instruction="s", messages=[ChatMessage("user", "x")],
-                                  context=AIRequest(AI_OWNER_ID, "42", "bid", "op"))
-        self.assertIn("закончились деньги", str(raised.exception))
-        self.assertTrue(store.out_of_credit())
-        info = common.balance_info({}, store)
-        self.assertEqual(formatting.balance_text(info), "закончился")
-        text = formatting.format_main(categories=2, muted=0, active=True, balance=info,
-                                      pilot=Mock(daily_limit=20, blocked=False, effective_mode="off",
-                                                 paused=Mock(return_value=False)))
-        self.assertIn("На счёте Anthropic закончились деньги", text)
-        # Topping up and entering the new balance clears the mark.
-        self.assertFalse(common.balance_info({"api_balance": "20", "api_balance_at": 4_000_000_000}, store)["empty"])
-        client._blocked_until = 0
-        with self.assertRaises(LLMError):
-            await client.generate(system_instruction="s", messages=[ChatMessage("user", "x")],
-                                  context=AIRequest(AI_OWNER_ID, "42", "bid", "op2"))
-        self.assertFalse(store.out_of_credit())
-
-    def test_money_is_read_leniently_and_nonsense_is_refused(self):
-        self.assertEqual(ai_actions._money("$25,5"), Decimal("25.50"))
-        self.assertEqual(ai_actions._money("12.349"), Decimal("12.35"))
-        self.assertEqual(ai_actions._money("0"), Decimal("0.00"))
-        for raw in ["", "много", "-5", "1e9", "NaN"]:
-            self.assertIsNone(ai_actions._money(raw), raw)
 
 
 if __name__ == "__main__":

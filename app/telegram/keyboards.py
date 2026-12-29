@@ -32,7 +32,6 @@ CALLBACK_PICK_CATEGORY_PREFIX = "pcat:"
 CALLBACK_BIDS = "bids"
 CALLBACK_BIDS_STATS = "bids:stats"
 CALLBACK_BIDS_COSTS = "bids:cost"
-CALLBACK_BIDS_BALANCE = "bids:bal"        # enter the API balance; bids:bal:clear forgets it
 CALLBACK_BULK = "bulk"                    # bid on every project without a bid: bulk, bulk:go, bulk:stop
 CALLBACK_AUTOPILOT = "ap"
 CALLBACK_QUEUE = "ap:queue"                # ap:queue:go, ap:queue:del:<project>, ap:queue:clear[:ok]
@@ -578,23 +577,13 @@ def autopilot_pause_keyboard() -> InlineKeyboardMarkup:
 def bids_keyboard(todo: int | None = None) -> InlineKeyboardMarkup:
     return _markup(
         [_button("🎯 Без отклика" + (f" · {todo}" if todo else ""), f"{CALLBACK_TODO_PREFIX}0")],
-        [_button("📊 Статистика", CALLBACK_BIDS_STATS), _button("💳 Расходы", CALLBACK_BIDS_COSTS)],
+        [_button("📊 Статистика", CALLBACK_BIDS_STATS), _button("🤖 Запросы к ИИ", CALLBACK_BIDS_COSTS)],
         [_menu()],
     )
 
 
 def report_keyboard(refresh: str) -> InlineKeyboardMarkup:
     return _markup([_button("🔄 Обновить", refresh)], [_button(BACK, CALLBACK_BIDS), _menu()])
-
-
-def costs_keyboard() -> InlineKeyboardMarkup:
-    return _markup([_button("💳 Указать баланс", CALLBACK_BIDS_BALANCE), _button("🔄 Обновить", CALLBACK_BIDS_COSTS)],
-                   [_button(BACK, CALLBACK_BIDS), _menu()])
-
-
-def balance_keyboard(*, filled: bool) -> InlineKeyboardMarkup:
-    clear = [_button("🗑 Сбросить", f"{CALLBACK_BIDS_BALANCE}:clear")] if filled else []
-    return cancel_keyboard(CALLBACK_BIDS_COSTS, clear)
 
 
 def bulk_confirm_keyboard(count: int, *, can_go: bool) -> InlineKeyboardMarkup:

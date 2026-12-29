@@ -5,7 +5,6 @@ import html
 import re
 import time
 from datetime import datetime
-from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from app import autopilot
@@ -473,7 +472,7 @@ def autopilot_state(pilot: autopilot.Autopilot, now: float | None = None) -> str
 def format_main(*, categories: int, muted: int, active: bool, pause_until: float | None = None,
                 pilot: autopilot.Autopilot | None = None, sent_today: int | None = None,
                 manual_today: int | None = None, todo: int | None = None, ai_on: bool = True,
-                now: float | None = None, balance: dict | None = None,
+                now: float | None = None, ai_problem: str = "",
                 updated: float | None = None, tz: str | None = None) -> str:
     """pilot is None for a subscriber: the screen then has no bid lines.
     updated: when the numbers were read; the screen redraws itself every minute."""
@@ -501,16 +500,11 @@ def format_main(*, categories: int, muted: int, active: bool, pause_until: float
             lines.append(f"      автопилот сам: <b>{sent_today - by_hand}</b> · по кнопке: <b>{by_hand}</b>")
     if todo is not None:
         lines.append(f"🎯 Без отклика: <b>{todo}</b>")
-    if balance is not None:
-        lines.append(f"💳 Баланс API: <b>{balance_text(balance)}</b>"
-                     + ("" if balance["left"] is not None or balance["empty"] else " · «Отклики» → «Расходы»"))
     if muted:
         lines.append(f"🔕 Без уведомлений: {categories_count(muted)}")
     warnings = []
-    if balance is not None and balance["empty"]:
-        warnings.append("⚠️ На счёте Anthropic закончились деньги: фильтр и отклики не работают. Пополни баланс.")
-    elif balance is not None and balance["left"] is not None and balance["left"] <= 0:
-        warnings.append("⚠️ По моим подсчётам баланс API на нуле. Сверь его в консоли Anthropic.")
+    if ai_problem in AI_PROBLEMS:
+        warnings.append(AI_PROBLEMS[ai_problem])
     if not ai_on:
         warnings.append("⚠️ ИИ отключён на сервере: фильтр и отклики не работают.")
     elif pilot.blocked and pilot.effective_mode == autopilot.MODE_AUTO:
@@ -757,55 +751,12 @@ def format_report(title: str, report: str) -> str:
 
 
 STATS_TITLE = "📊 <b>Статистика откликов</b>"
-COSTS_TITLE = "💳 <b>Расходы на ИИ</b>"
-
-# --- API balance: entered by the owner, the bot subtracts what it spends ---
-
-LOW_BALANCE = Decimal("1")
-BALANCE_BAD = "⚠️ Не понял сумму. Пришли число в долларах, например 25 или 12.50."
-
-
-def balance_text(balance: dict) -> str:
-    """The balance in a few words, for the main screen."""
-    if balance["empty"]:
-        return "закончился"
-    if balance["left"] is None:
-        return "не указан"
-    left = max(balance["left"], Decimal(0))
-    return f"≈ ${left:.2f}" + (" · мало" if left < LOW_BALANCE else "")
-
-
-def _balance_details(balance: dict | None, tz: str | None) -> list[str]:
-    if balance is None:
-        return []
-    lines = [f"Баланс API: <b>{balance_text(balance)}</b>"]
-    if balance["left"] is not None:
-        try:
-            when = datetime.fromtimestamp(balance["since"], ZoneInfo(tz or "Europe/Kyiv")).strftime("%d.%m %H:%M")
-        except Exception:
-            when = time.strftime("%d.%m %H:%M", time.localtime(balance["since"]))
-        lines.append(f"Указан ${balance['start']:.2f} {when}, с тех пор потрачено ${balance['spent']:.2f}.")
-    return lines
-
-
-def format_costs(report: str, balance: dict | None, tz: str | None, notice: str = "") -> str:
-    head = [notice, ""] if notice else []
-    details = _balance_details(balance, tz)
-    return "\n".join([*head, COSTS_TITLE, *([""] + details if details else []), "",
-                      html.escape(_clip_units(report, 3300))])
-
-
-def format_balance_input(balance: dict | None, tz: str | None, error: str = "") -> str:
-    lines = [error, ""] if error else []
-    lines += ["💳 <b>Баланс API</b>",
-              "Anthropic не отдаёт баланс программам, поэтому я веду его сам: ты присылаешь остаток "
-              "из консоли Anthropic (раздел Billing), а я вычитаю всё, что трачу на фильтр и отклики. "
-              "После пополнения пришли новый остаток.",
-              "Считаю только расходы этого бота: если ключ используется где-то ещё, сверяй с консолью.",
-              "", *_balance_details(balance, tz), "",
-              "Пришли сумму в долларах. Например: <code>25</code> или <code>12.50</code>"]
-    return "\n".join(lines)
-
+COSTS_TITLE = "🤖 <b>Запросы к ИИ</b>"
+AI_PROBLEMS = {
+    "limit": "⚠️ Лимит подписки Claude исчерпан: фильтр и отклики не работают, пока он не сбросится.",
+    "login": "⚠️ Claude Code на сервере вышел из аккаунта: фильтр и отклики не работают. Нужен повторный вход.",
+    "offline": "⚠️ Claude Code на сервере не отвечает: фильтр и отклики не работают.",
+}
 
 # --- One button: bid on every project without a bid ---
 

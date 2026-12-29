@@ -1,0 +1,14 @@
+[Unit]
+Description=Claude Code calls of the Freelancehunt Telegram bot
+Before=docker.service
+
+[Socket]
+ListenStream=/run/freelancenotify-claude/claude.sock
+# Root only: the bot's container is the one client.
+DirectoryMode=0700
+SocketMode=0600
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

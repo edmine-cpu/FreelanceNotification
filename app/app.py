@@ -4,10 +4,8 @@ import os
 import signal
 from pathlib import Path
 
-import httpx
-
 from app.config import Settings
-from app.ai import BidGenerator, AnthropicClient, OrderScreener
+from app.ai import BidGenerator, ClaudeCodeClient, OrderScreener
 from app.ai.policy import AI_OWNER_ID, ai_allowed
 from app.ai.store import AIStore
 from app.ai.cases import ensure_cases_json
@@ -40,37 +38,23 @@ async def run(settings: Settings) -> None:
     generators: dict[int, BidGenerator] = {}
     ai_store = AIStore(settings.state_file.parent / "ai.sqlite3")
     ai_store.recover_interrupted()
-    http = httpx.AsyncClient()
     bid_client = None
     screener = None
     rates_provider = RatesProvider(fallback=settings.fallback_rates)
 
-    async def alert_usage():
-        for month, threshold, level, total in ai_store.claim_alerts(
-            AI_OWNER_ID, settings.ai_monthly_alert_usd, settings.ai_cost_timezone
-        ):
-            try:
-                await bot.send_message(
-                    AI_OWNER_ID, f"Расходы AI за {month}: ${total:.4f}, достигнуто {level}% "
-                    f"порога ${threshold}. AI продолжает работать.", parse_mode=None)
-            except Exception:
-                ai_store.release_alert(month, threshold, level)
-                log.warning("could not deliver AI usage alert")
-
     if settings.ai_active:
-        bid_client = AnthropicClient(
-            settings.anthropic_api_key.get_secret_value(), settings.ai_bid_model,
-            http=http, store=ai_store, timeout=settings.ai_bid_timeout_sec,
-            max_tokens=settings.ai_bid_max_tokens, effort=settings.ai_bid_effort, on_usage=alert_usage)
-        screen_client = AnthropicClient(
-            settings.anthropic_api_key.get_secret_value(), settings.ai_screen_model,
-            http=http, store=ai_store, timeout=settings.ai_screen_timeout_sec,
-            max_tokens=settings.ai_screen_max_tokens, on_usage=alert_usage)
+        bid_client = ClaudeCodeClient(
+            settings.ai_bid_model, socket=settings.claude_socket, store=ai_store,
+            effort=settings.ai_bid_effort, timeout=settings.ai_bid_timeout_sec)
+        screen_client = ClaudeCodeClient(
+            settings.ai_screen_model, socket=settings.claude_socket, store=ai_store,
+            effort=settings.ai_screen_effort, timeout=settings.ai_screen_timeout_sec)
         screener = OrderScreener(screen_client, user_id=AI_OWNER_ID, store=ai_store,
                                  max_context_chars=settings.ai_max_context_chars)
-        log.info("AI owner=%s screen=%s bid=%s", AI_OWNER_ID, settings.ai_screen_model, settings.ai_bid_model)
+        log.info("Claude Code owner=%s screen=%s/%s bid=%s/%s", AI_OWNER_ID, settings.ai_screen_model,
+                 settings.ai_screen_effort, settings.ai_bid_model, settings.ai_bid_effort)
     else:
-        log.info("AI disabled (no ANTHROPIC_API_KEY or AI_ENABLED=false)")
+        log.info("AI disabled (no CLAUDE_SOCKET or AI_ENABLED=false)")
 
     def generator_for(user: UserContext) -> BidGenerator | None:
         if bid_client is None or not ai_allowed(user.user_id):
@@ -177,7 +161,6 @@ async def run(settings: Settings) -> None:
         await viewer.cleanup()
     if bidder is not None:
         await bidder.shutdown()
-    await http.aclose()
     ai_store.close()
     await source.aclose()
     await bot.session.close()

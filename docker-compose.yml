@@ -13,6 +13,8 @@ services:
       FH_BROWSER_VPN: ${FH_BROWSER_VPN:-off}
       # The owner window lives outside Compose. An unavailable socket pauses the bot.
       FH_FIREFOX_SOCKET_DIR: ${FH_FIREFOX_SOCKET_DIR-/run/fh-owner-firefox/bot}
+      # Claude Code on the host (deploy/claude). The login never enters this container.
+      CLAUDE_SOCKET: ${CLAUDE_SOCKET-/run/freelancenotify-claude/claude.sock}
       STATE_FILE: /data/state.json
       QUOTE_FILE: /data/quotes.json
       # The remote screen for the Cloudflare check, behind nginx with HTTPS.
@@ -25,6 +27,7 @@ services:
     volumes:
       - ./data:/data
       - /run/fh-owner-firefox/bot:/run/fh-owner-firefox/bot:ro
+      - /run/freelancenotify-claude:/run/freelancenotify-claude:ro
     logging:
       driver: json-file
       options:

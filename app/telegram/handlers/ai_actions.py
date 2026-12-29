@@ -7,7 +7,6 @@ import logging
 import re
 import time
 import uuid
-from decimal import Decimal, InvalidOperation
 
 import httpx
 from aiogram import F, Router
@@ -15,7 +14,6 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from app import autopilot
@@ -32,7 +30,6 @@ from app.projects import Project
 from .. import bid_queue, formatting, keyboards, views
 from ..bid_status import FULL_NOTICE, bid_placed
 from . import common
-from .callbacks import _edit_menu_from_state, _remember_menu_message
 from .common import OWNER_ONLY, PLACING, render
 
 router = Router(name="ai_actions")
@@ -297,30 +294,9 @@ def _stats_view(ai_store: AIStore, user_id: int) -> views.View:
             keyboards.report_keyboard(keyboards.CALLBACK_BIDS_STATS))
 
 
-class BalanceFlow(StatesGroup):
-    awaiting = State()
-
-
-async def _costs_view(ai_store: AIStore, settings: Settings, store: StateStore, user_id: int,
-                      notice: str = "") -> views.View:
-    tz = settings.ai_cost_timezone
-    balance = common.balance_info(await store.prefs(), ai_store)
-    return formatting.format_costs(ai_store.report(user_id, tz), balance, tz, notice), keyboards.costs_keyboard()
-
-
-async def _balance_view(ai_store: AIStore, settings: Settings, store: StateStore, error: str = "") -> views.View:
-    balance = common.balance_info(await store.prefs(), ai_store)
-    return (formatting.format_balance_input(balance, settings.ai_cost_timezone, error),
-            keyboards.balance_keyboard(filled=bool(balance) and balance["left"] is not None))
-
-
-def _money(raw: str) -> Decimal | None:
-    """"$12,50" -> 12.50; None when it is not a sane amount of dollars."""
-    try:
-        value = Decimal(raw.replace("$", "").replace(" ", "").replace(",", "."))
-    except InvalidOperation:
-        return None
-    return value.quantize(Decimal("0.01")) if value.is_finite() and 0 <= value <= 100_000 else None
+def _costs_view(ai_store: AIStore, settings: Settings, user_id: int) -> views.View:
+    return (formatting.format_report(formatting.COSTS_TITLE, ai_store.report(user_id, settings.ai_cost_timezone)),
+            keyboards.report_keyboard(keyboards.CALLBACK_BIDS_COSTS))
 
 
 @router.callback_query(F.data.regexp(r"^bids(:|$)"))
@@ -333,14 +309,7 @@ async def bids_section(callback: CallbackQuery, settings: Settings, store: State
     if callback.data == keyboards.CALLBACK_BIDS_STATS:
         view = _stats_view(ai_store, user_id)
     elif callback.data == keyboards.CALLBACK_BIDS_COSTS:
-        view = await _costs_view(ai_store, settings, store, user_id)
-    elif callback.data == keyboards.CALLBACK_BIDS_BALANCE:
-        await state.set_state(BalanceFlow.awaiting)
-        await _remember_menu_message(callback, state)
-        view = await _balance_view(ai_store, settings, store)
-    elif callback.data == keyboards.CALLBACK_BIDS_BALANCE + ":clear":
-        await store.update_prefs(api_balance=None, api_balance_at=None)
-        view = await _costs_view(ai_store, settings, store, user_id, "Сбросил.")
+        view = _costs_view(ai_store, settings, user_id)
     else:
         view = _bids_view(settings, await autopilot.load(store, settings, bidder), bidder, user_id)
     await common.edit(callback, *view)
@@ -354,26 +323,7 @@ async def usage_command(message: Message, settings: Settings, store: StateStore,
     if not _identity(message):
         await message.answer(OWNER_ONLY)
         return
-    await common.send_panel(message, store, await _costs_view(ai_store, settings, store, message.from_user.id))
-
-
-@router.message(BalanceFlow.awaiting)
-async def balance_message(message: Message, settings: Settings, store: StateStore, ai_store: AIStore,
-                          state: FSMContext):
-    """The owner's answer to "what is the balance in the console?"."""
-    if not _identity(message):
-        await state.clear()
-        return
-    value = _money((message.text or "").strip())
-    await common.delete(message)
-    if value is None:
-        await _edit_menu_from_state(message, state,
-                                    *await _balance_view(ai_store, settings, store, formatting.BALANCE_BAD))
-        return
-    await store.update_prefs(api_balance=str(value), api_balance_at=time.time())
-    view = await _costs_view(ai_store, settings, store, message.from_user.id, "Сохранил.")
-    await _edit_menu_from_state(message, state, *view)
-    await state.clear()
+    await common.send_panel(message, store, _costs_view(ai_store, settings, message.from_user.id))
 
 
 @router.message(Command("bid_stats"))

@@ -7,13 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, User
 
 from app.ai import BidGenerator
-from app.ai.client import AnthropicClient
 from app.ai.policy import AI_OWNER_ID
 from app.ai.pricing import AtomicQuoteStore
 from app.ai.store import AIStore
@@ -21,7 +19,8 @@ from app.config import Settings
 from app.storage.users import UserRegistry
 from app.telegram import keyboards
 from app.telegram.bot import build_dispatcher
-from test_anthropic_client import response
+from test_ai_migration import last_message
+from test_claude_client import FakeClaude, response
 from test_dispatcher_flow import RecordingSession
 from functools import partial
 from test_public_notifier import project as sample_project
@@ -51,7 +50,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.settings = Settings(_env_file=None, telegram_bot_token="123456:ABC", freelancehunt_token="test",
-                                 anthropic_api_key="test", state_file=root/"state.json")
+                                 claude_socket="/run/test.sock", state_file=root/"state.json")
         self.registry = UserRegistry(self.settings)
         self.owner = await self.registry.get(AI_OWNER_ID)
         self.other = await self.registry.get(111)
@@ -62,19 +61,16 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.calls = []
         self.bad_response = False
         async def transport(request):
-            payload = json.loads(request.content)
-            self.calls.append(payload)
+            self.calls.append(request)
             await asyncio.sleep(.001)
             if self.bad_response:
                 self.bad_response = False
                 return response("bad JSON")
             data = {"prose": f"Вариант {len(self.calls)}: подключу API календаря к боту"}
-            if "scope_tier" in payload["output_config"]["format"]["schema"]["properties"]:
+            if "scope_tier" in request["schema"]["properties"]:
                 data["scope_tier"] = "8"
             return response(json.dumps(data, ensure_ascii=False))
-        self.http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
-        self.addAsyncCleanup(self.http.aclose)
-        client = AnthropicClient("test", "claude-opus-5-5", http=self.http, store=self.store, effort="low")
+        client = FakeClaude(transport, self.store)
         self.generator = BidGenerator(client, user_id=AI_OWNER_ID, ai_store=self.store,
             quote_store=AtomicQuoteStore(self.owner.quote_path), system_prompt_path=self.owner.system_prompt_path,
             examples_path=self.owner.prompt_examples_path, profile_provider=self.owner.store.profile)
@@ -262,7 +258,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         before = pending["previous"]["quote"]
         await self.feed(text="Короче, добавь вопрос про API")
         self.assertEqual(len(self.calls), 2)
-        target = json.loads(self.calls[-1]["messages"][-1]["content"])
+        target = last_message(self.calls[-1])
         self.assertEqual(target["corrections"], "Короче, добавь вопрос про API")
         self.assertEqual(target["previous_bid"], pending["previous"]["rendered"])
         self.assertEqual(self.session.requests[-1].__api_method__, "editMessageText")
@@ -276,7 +272,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_pending["previous"]["quote"], before)
         await self.feed(callback="ai_skip:"+next_pending["id"])
         self.assertEqual(len(self.calls), 3)
-        self.assertEqual(json.loads(self.calls[-1]["messages"][-1]["content"])["corrections"], "")
+        self.assertEqual(last_message(self.calls[-1])["corrections"], "")
         self.assertEqual(self.store.revision(AI_OWNER_ID, next_pending["id"])["status"], "success")
 
     async def test_invalid_input_preserves_waiting_no_ai_reprice_explains(self):
@@ -353,7 +349,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
         retry = self.latest_retry()
         event = await self.feed(callback=retry)
         self.assertEqual(len(self.calls), 3)
-        self.assertEqual(json.loads(self.calls[-1]["messages"][-1]["content"])["corrections"], "Пиши короче")
+        self.assertEqual(last_message(self.calls[-1])["corrections"], "Пиши короче")
         await self.feed(callback=retry, event_id=event)
         self.assertEqual(len(self.calls), 3)
         self.assertIsNotNone(self.store.bid(AI_OWNER_ID, "42", pending["previous"]["version"]))
@@ -414,7 +410,7 @@ class OwnerFlowTest(unittest.IsolatedAsyncioTestCase):
             before = len(self.calls)
             await self.feed(text=text)
             self.assertEqual(len(self.calls), before+1)
-            self.assertEqual(json.loads(self.calls[-1]["messages"][-1]["content"])["corrections"], text)
+            self.assertEqual(last_message(self.calls[-1])["corrections"], text)
             await self.feed(callback=self.latest_regen())
 
     async def test_owner_link_offers_bid_without_screening(self):
