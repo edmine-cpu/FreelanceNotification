@@ -201,7 +201,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Попыток было: 3, больше не повторяю.", report)
         self.assertIn("Отклик не отправлен", self.bot.edit_message_text.await_args.kwargs["text"])
 
-    async def test_unsent_bids_never_leave_the_queue_on_their_own(self):
+    async def test_unconfirmed_missing_form_holds_the_bid_until_manual_retry(self):
         old = self.item("1", at=1)
         self.assertEqual([i["id"] for i in await self.drain([old], AsyncMock(
             side_effect=BidSubmitError("site_limit", "Лимит Freelancehunt.", 1)))], ["1"])
@@ -496,6 +496,101 @@ if __name__ == "__main__":
 
 
 class ArchiveAndSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_projects_including_held_bids_leave_queue_once(self):
+        now = int(time.time())
+        queue = [RetryTests.item(str(i), published_ts=now, hold=True, title=f"Test {i}") for i in range(6)]
+        store = Store({"autopilot_queue": queue, "autopilot_archive": [{"id": "older"}]})
+        source = SimpleNamespace(project_status=AsyncMock(side_effect=[22, 33, 11, 0, RuntimeError("429"), 999]))
+        self.assertEqual(await bid_queue.archive_expired(store, source), 2)
+        self.assertEqual(await bid_queue.archive_expired(store, source), 0)
+        self.assertEqual(source.project_status.await_count, 6)
+        self.assertEqual([x["id"] for x in bid_queue.items(store.data)], ["2", "3", "4", "5"])
+        archive = bid_queue.archived(store.data)
+        self.assertEqual([x["id"] for x in archive], ["0", "1", "older"])
+        self.assertEqual([x["closed_status"] for x in archive[:2]], [22, 33])
+        self.assertEqual(archive[1]["title"], "Test 1")
+        self.assertTrue(all(x["hold"] for x in bid_queue.items(store.data)))
+
+    async def test_unavailable_status_is_rechecked_after_cooldown(self):
+        now = 2_000_000_000
+        store = Store({"autopilot_queue": [RetryTests.item("1", published_ts=now, hold=True)]})
+        source = SimpleNamespace(project_status=AsyncMock(side_effect=[RuntimeError("503"), 22]))
+        with patch("time.time", return_value=now):
+            self.assertEqual(await bid_queue.archive_expired(store, source), 0)
+            self.assertEqual(await bid_queue.archive_expired(store, source), 0)
+        with patch("time.time", return_value=now + bid_queue.STATUS_INTERVAL):
+            self.assertEqual(await bid_queue.archive_expired(store, source), 1)
+        self.assertFalse(bid_queue.items(store.data))
+        self.assertEqual(source.project_status.await_count, 2)
+
+    async def test_closed_skipped_before_browser_and_rechecked_if_form_disappears(self):
+        store = Store({"autopilot_queue": [RetryTests.item("1"), RetryTests.item("2")]})
+        source = SimpleNamespace(project_status=AsyncMock(side_effect=[22, 11, 33]),
+                                 has_my_bid=AsyncMock(return_value=False))
+        bidder = Mock(submit=AsyncMock(side_effect=BidSubmitError("unavailable", "Нет формы")))
+        ai = Mock(bid=Mock(side_effect=lambda user, pid, v: bid(pid)), bid_sent=Mock(return_value=False))
+        bot = AsyncMock()
+        await bid_queue.send_queue(bot, 1, user_id=AI_OWNER_ID, store=store, settings=SimpleNamespace(fh_remote_url=""),
+                                   bidder=bidder, ai_store=ai, source=source, force=True)
+        self.assertEqual([c.args[0].url for c in bidder.submit.await_args_list], [URL.format(2)])
+        self.assertEqual([c.args[0] for c in source.project_status.await_args_list], ["1", "2", "2"])
+        self.assertFalse(bid_queue.items(store.data))
+        self.assertEqual({i["id"] for i in bid_queue.archived(store.data)}, {"1", "2"})
+        self.assertIn("закрытые проекты", bot.send_message.await_args.kwargs["text"])
+        ai.mark_bid_sent.assert_not_called()
+
+    async def test_signed_in_with_three_closed_and_one_ongoing_skips_browser(self):
+        now = int(time.time())
+        queue = [RetryTests.item(str(i), published_ts=now, status_after=now + 600) for i in range(4)]
+        store = Store({"autopilot_queue": queue, "autopilot_mode": "auto", "autopilot_blocked": "session"})
+        source = SimpleNamespace(project_status=AsyncMock(side_effect=[22, 33, 33, 14]),
+                                 has_my_bid=AsyncMock(return_value=False))
+        bidder = Mock(manual_handoff=True, resume_remote=AsyncMock(return_value=True),
+                      check_session=AsyncMock(return_value=""), submit=AsyncMock())
+        ai = Mock(bid=Mock(side_effect=lambda user, pid, v: bid(pid)), bid_sent=Mock(return_value=False))
+        bot = AsyncMock()
+        await bid_queue.resume(bot, 1, user_id=AI_OWNER_ID, store=store, settings=SimpleNamespace(fh_remote_url=""),
+                               bidder=bidder, ai_store=ai, source=source)
+        bidder.check_session.assert_awaited_once()
+        bidder.submit.assert_not_awaited()
+        self.assertNotIn("autopilot_blocked", store.data)
+        self.assertEqual(len(bid_queue.archived(store.data)), 3)
+        self.assertEqual([i["suspended_status"] for i in bid_queue.items(store.data)], [14])
+        self.assertFalse(bid_queue.due(store.data))
+        text = bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Вход подтверждён", text)
+        self.assertIn("закрытые проекты — 3", text)
+        self.assertIn("не принимают ставки — 1", text)
+        self.assertFalse(bid_queue.busy(AI_OWNER_ID))
+        source.project_status.side_effect = [RuntimeError(), 11]
+        await bid_queue.archive_expired(store, source, refresh=True)
+        self.assertFalse(bid_queue.due(store.data))
+        await bid_queue.archive_expired(store, source, refresh=True)
+        self.assertTrue(bid_queue.due(store.data))
+
+    async def test_repeat_button_reports_queue_progress_without_a_second_submit(self):
+        from app.telegram.handlers.autopilot import _check_flow
+        callback = Mock(answer=AsyncMock())
+        callback.from_user.id = AI_OWNER_ID
+        async def submit(*args, **kwargs):
+            await _check_flow(callback, "unblock", "", bidder=bidder, settings=SimpleNamespace())
+        bidder = Mock(check_session=AsyncMock(return_value=""), resume_remote=AsyncMock(return_value=False),
+                      submit=AsyncMock(side_effect=submit))
+        await ResumeTests().resume({"autopilot_queue": ResumeTests.queue("1")}, bidder)
+        callback.answer.assert_awaited_once()
+        self.assertIn("Вход подтверждён. Обрабатываю проект 1 из 1", callback.answer.await_args.args[0])
+        bidder.submit.assert_awaited_once()
+        self.assertFalse(bid_queue.busy(AI_OWNER_ID))
+
+    async def test_status_check_cannot_archive_a_replaced_version(self):
+        store = Store({"autopilot_queue": [RetryTests.item("1")]})
+        async def change(pid):
+            await bid_queue.enqueue(store, pid, "new", 23)
+            return 22
+        await bid_queue.archive_expired(store, SimpleNamespace(project_status=change))
+        self.assertEqual([bid_queue.identity(i) for i in bid_queue.items(store.data)], [("1", "new")])
+        self.assertFalse(bid_queue.archived(store.data))
+
     async def test_exact_boundary_and_late_draft(self):
         now = 2_000_000_000
         queue = [{"id": str(i), "v": "v", "at": now, "published_ts": now - age, "hold": True}

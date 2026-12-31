@@ -1,3 +1,4 @@
+import asyncio
 import time
 import unittest
 from decimal import Decimal
@@ -179,14 +180,30 @@ class FirefoxBidderTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_page_does_not_claim_login_failed_or_retry_submit(self):
         from app.telegram import formatting
         request = AsyncMock(return_value={"state": "loading"})
-        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox.asyncio.sleep", AsyncMock()), \
-                patch("app.browser.firefox._LOAD_POLLS", 3):
+        with patch.object(self.bidder, "_request", request), patch("app.browser.firefox._LOAD_SECONDS", 0):
             text = formatting.resume_failed(await self.bidder.check_session())
             self.assertIn("загружается", text)
             self.assertNotIn("Вход ещё не работает", text)
             with self.assertRaises(ValueError):
                 await self.bidder._ready("submit")
-            self.assertEqual(request.await_count, 3)
+            request.assert_awaited_once_with("status")
+
+    async def test_missing_form_deadline_includes_slow_status_round_trip(self):
+        self.bidder._confirmed = True
+        async def slow():
+            await asyncio.Event().wait()
+
+        replies = iter([{"state": "opened"}, {"state": "signed", "project": "42.html"}, None])
+        async def request(op, **kwargs):
+            return next(replies) or await slow()
+
+        with patch.object(self.bidder, "_request", AsyncMock(side_effect=request)) as calls, \
+                patch("app.browser.firefox.asyncio.sleep", AsyncMock()), patch("app.browser.firefox._FORM_SECONDS", .01):
+            with self.assertRaises(BidSubmitError) as error:
+                await asyncio.wait_for(self.bidder.submit(self.order), 1)
+        self.assertEqual(error.exception.reason, "unavailable")
+        self.assertTrue(self.bidder.signed_in())
+        self.assertEqual([c.args[0] for c in calls.await_args_list], ["open", "status", "status"])
 
     async def test_form_has_to_match_and_api_confirms_a_single_click(self):
         self.bidder._confirmed = True

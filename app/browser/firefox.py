@@ -23,7 +23,8 @@ _CONFIRM = "Открой вкладку Freelancehunt в Firefox и нажми �
 _CHANGED = "Вкладка или поля формы изменились. Проверь проект вручную."
 _UNKNOWN = "Не удалось подтвердить отправку. Проверь свои ставки перед повтором."
 PAGE_LOADING = "Firefox ещё загружает страницу. Когда она откроется, нажми «Я прошёл, продолжай»."
-_LOAD_POLLS = 120
+_LOAD_SECONDS = 60
+_FORM_SECONDS = 8
 
 
 class _Challenge(BidSubmitError):
@@ -96,14 +97,20 @@ class FirefoxBidder(BrowserBidder):
         # The extension reports loading BEFORE dispatch. Never replay a submit or a lost response.
         if op not in ("status", "open", "fill"):
             raise ValueError("unsafe operation")
-        for attempt in range(_LOAD_POLLS):
-            result = await self._request(op, **args)
-            if result["state"] != "loading":
-                if attempt:
-                    log.info("Firefox ready for %s after %d loading checks", op, attempt)
-                return result
-            await asyncio.sleep(.5)
-        raise BidSubmitError("session", PAGE_LOADING)
+        # Include the socket round trips in the deadline.
+        attempt = 0
+        try:
+            async with asyncio.timeout(_LOAD_SECONDS):
+                while True:
+                    result = await self._request(op, **args)
+                    if result["state"] != "loading":
+                        if attempt:
+                            log.info("Firefox ready for %s after %d loading checks", op, attempt)
+                        return result
+                    attempt += 1
+                    await asyncio.sleep(.5)
+        except TimeoutError:
+            raise BidSubmitError("session", PAGE_LOADING) from None
 
     def _expect(self, result, state, project=None):
         if result["state"] == "challenge":
@@ -124,6 +131,7 @@ class FirefoxBidder(BrowserBidder):
                 info = await self._ready("status")
                 if info["state"] == "challenge":
                     info = await self._recheck_challenge()
+                log.info("Firefox sign-in check: %s", info["state"])
                 problem = self._problem(info["state"])
             except BidSubmitError as exc:
                 problem = str(exc)
@@ -224,9 +232,12 @@ class FirefoxBidder(BrowserBidder):
         project = match[1]
         opened = await self._ready("open", url=url)
         self._expect(opened, "opened")
-        for _ in range(40):
-            await asyncio.sleep(.5)
-            info = await self._ready("status")
+        # Wait for the first loaded page separately. Once signed in on this
+        # project, a missing form must not tie up the rest of the queue.
+        await asyncio.sleep(.5)
+        info = await self._ready("status")
+        deadline = asyncio.get_running_loop().time() + _FORM_SECONDS
+        while True:
             self._expect(info, "signed", project)
             if info.get("project") != project:
                 raise BidSubmitError("session", _CHANGED)
@@ -234,8 +245,13 @@ class FirefoxBidder(BrowserBidder):
                 raise limit
             if currency := info.get("currency"):
                 break
-        else:
-            raise BidSubmitError("unavailable", "Не вижу формы ставки. Проверь проект вручную.")
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.sleep(.5)
+                    info = await self._ready("status")
+            except TimeoutError:
+                log.info("Firefox signed in, no bid form within %ds", _FORM_SECONDS)
+                raise BidSubmitError("unavailable", "Не вижу формы ставки. Проверь проект вручную.") from None
         if not amounts.get(currency):
             raise BidSubmitError("currency", "Не удалось определить цену в валюте формы.")
         if expires and time.time() >= expires:

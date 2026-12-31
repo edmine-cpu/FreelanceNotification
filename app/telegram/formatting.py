@@ -244,7 +244,6 @@ VPN_NOTICE = ("⚠️ <b>Planet VPN не подтвердил подключен
 
 REMOTE_OFF = ("Браузер с телефона на сервере не настроен. Открой его с компьютера "
               "(deploy/README.md, «Автоотклик через браузер») и нажми «Я прошёл проверку».")
-REMOTE_BUSY = "Сначала дождись проверки входа: она уже идёт."
 RESUME_STARTED = "Проверяю вход в открытой вкладке."
 
 
@@ -305,25 +304,30 @@ def site_limit_alert(cause: str) -> str:
 
 
 def resume_done(*, sent: int, failed: list[tuple[Project, str]], skipped: int, stopped: str,
-                left: int, held: int = 0, timed_out: bool = False, resumed: bool = True) -> str:
+                left: int, held: int = 0, timed_out: bool = False, resumed: bool = True,
+                closed: int = 0, suspended: int = 0) -> str:
     if resumed:
-        head = "✅ <b>Вход работает, автопилот снова отправляет</b>"
+        head = "✅ <b>Вход подтверждён</b>"
     else:
         head = "📤 <b>Отправил отклики из очереди</b>" if sent else "📤 <b>Очередь откликов</b>"
     lines = [head]
     if timed_out:
         lines.append("Ссылка истекла, вход подтверждён.")
-    if sent or failed or skipped or left:
+    if sent or failed or skipped or left or closed:
         lines.append(f"Из очереди отправлено: <b>{sent}</b>")
     if skipped:
         lines.append(f"Отклик на проекте уже есть: {skipped}")
+    if closed:
+        lines.append(f"Перенёс в архив отклики на закрытые проекты — {closed}.")
+    if suspended:
+        lines.append(f"Пока не принимают ставки — {suspended}. Черновики сохранены, проверю статус позже.")
     if failed:
         lines += ["", "Не отправились, причина в сообщении проекта:", *_bulk_items(failed)]
     if stopped:
         lines += ["", f"⏹ Остановился: {html.escape(stopped)}"]
         if left:
             lines.append(f"Остались в очереди: {left}. Отправлю сам, когда лимит снимется.")
-    elif left > held:
+    elif left > held + suspended:
         lines += ["", f"Остались в очереди: {left}. Повторю сам, время видно в «⏳ Очередь»."]
     if held and not stopped:
         lines += ["", f"Сам больше не повторяю: {held}. Они остаются в «⏳ Очередь», отправить можно "
@@ -407,6 +411,8 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
         return ("⏳ <b>Очередь откликов пуста</b>\n\n"
                 "Сюда попадают готовые отклики, которые не ушли: проверка Cloudflare, лимит ставок "
                 "Freelancehunt или бота, сбой браузера. Я повторяю их сам и пишу, когда отправил.")
+    if all(item.get("suspended_status") for item, _ in entries):
+        status = "Проекты пока не принимают ставки. Черновики сохранены."
     lines = [f"⏳ <b>Очередь откликов</b>: {len(entries)}", status, ""]
     for number, (item, project) in enumerate(entries[:QUEUE_SHOWN], start=1):
         if project is None:
@@ -414,7 +420,10 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
             continue
         link = f'<a href="{html.escape(project.url, quote=True)}">{html.escape(_clip(project.title, 60))}</a>'
         detail = ["⚠️ не отправился" if item.get("hold") else QUEUE_WHY.get(item.get("why"), "⏳ ждёт отправки")]
-        if item.get("manual_only"):
+        if item.get("suspended_status"):
+            detail = ["⏸ проект уже в работе" if item["suspended_status"] == 14 else "⏸ приём ставок приостановлен",
+                      "проверю статус позже"]
+        elif item.get("manual_only"):
             detail = ["☑️ только по выбору"]
         elif item.get("why") == "failed":
             err = (item.get("err") or "").strip()
@@ -428,7 +437,7 @@ def format_queue(entries: list[tuple[dict, Project | None]], *, status: str, now
         lines += [f"{number}. {link}", "    " + " · ".join(detail)]
     if len(entries) > QUEUE_SHOWN:
         lines.append(f"… и ещё {len(entries) - QUEUE_SHOWN}")
-    lines += ["", "Через 72 часа с публикации проект переходит в архив. «✖️ N» убирает из очереди, черновик остаётся в его сообщении."]
+    lines += ["", "Закрытые проекты и проекты старше 72 часов переходят в архив. «✖️ N» убирает из очереди, черновик остаётся в его сообщении."]
     return "\n".join(lines)
 
 

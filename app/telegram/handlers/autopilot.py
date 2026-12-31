@@ -205,11 +205,13 @@ async def _queue_list(callback, args, store, ai_store, source):
         page = _int(rest[0]) if rest else 0
         pages = max(1, (len(entries) + 7) // 8)
         page = min(page, pages - 1)
-        lines = [f"🗄 <b>Архив · {len(entries)}</b>  {page+1}/{pages}", "Проекты старше 72 часов. Отклики сохранены.", ""]
+        lines = [f"🗄 <b>Архив · {len(entries)}</b>  {page+1}/{pages}", "Отклики сохранены.", ""]
         for item in entries[page*8:page*8+8]:
             title = html.escape((item.get("title") or "Проект " + item["id"])[:90])
             url = html.escape(item.get("url") or "")
-            lines.append(f'• <a href="{url}">{title}</a>' if url else f"• {title}")
+            reason = "закрыт" if item.get("closed_status") else "старше 72 часов"
+            link = f'<a href="{url}">{title}</a>' if url else title
+            lines.append(f"• {link} — {reason}")
         await edit(callback, "\n".join(lines), keyboards.queue_list_keyboard(page, pages))
         await callback.answer()
         return
@@ -247,7 +249,7 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
     toast = ""
     if action in {"pick", "page", "toggle", "archive"}:
         if action != "archive" and bid_queue.busy(user_id):
-            await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
+            await callback.answer(bid_queue.progress(user_id), show_alert=True)
             return
         await _queue_list(callback, args, store, ai_store, source)
         return
@@ -272,7 +274,7 @@ async def _queue_flow(callback: CallbackQuery, args: list[str], *, settings: Set
             await callback.answer(_NO_BROWSER, show_alert=True)
             return
         if bid_queue.busy(user_id):
-            await callback.answer(formatting.QUEUE_BUSY, show_alert=True)
+            await callback.answer(bid_queue.progress(user_id), show_alert=True)
             return
         await bid_queue.archive_expired(store, source)
         if not await bid_queue.choose(store, selected):
@@ -356,7 +358,7 @@ async def _check_flow(callback: CallbackQuery, section: str, value: str, **deps)
                    keyboards.autopilot_blocked_keyboard(remote=bool(settings.fh_remote_url)))
         return
     if bid_queue.busy(user_id):
-        await callback.answer(formatting.REMOTE_BUSY, show_alert=True)
+        await callback.answer(bid_queue.progress(user_id), show_alert=True)
         return
     if section == "remote" and value != "done":
         if not settings.fh_remote_url:
